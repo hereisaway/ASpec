@@ -25,13 +25,10 @@ def refinement_loss(
     *, scores: torch.Tensor, candidates: torch.Tensor,
     target_candidates: torch.Tensor, teacher_candidate_logits: torch.Tensor,
     proposal_labels: torch.Tensor, proposal_weights: torch.Tensor,
-    proposal_supervised: torch.Tensor, sequence_shape: tuple[int, ...],
-    ce_weight: float, mass_threshold: float,
+    proposal_supervised: torch.Tensor, ce_weight: float, mass_threshold: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
            torch.Tensor, torch.Tensor]:
-    """Sequence-local refinement reduction with full-vocab eligibility mass."""
-    tokens = proposal_labels.shape[-1]
-    shape = (*sequence_shape, tokens)
+    """Microbatch-wide refinement means, matching SpecForge #1038."""
     mass = target_candidates.sum(-1)
     covered = candidates == proposal_labels.unsqueeze(-1)
     ce_mask = covered.any(-1)
@@ -40,36 +37,22 @@ def refinement_loss(
         covered.long().argmax(-1).reshape(-1),
         reduction="none",
     ).reshape(proposal_labels.shape) * ce_mask
-    # The reference takes a softmax over the gathered candidate logits; the
-    # full-vocabulary mass is only an eligibility check.
+    # Full-vocabulary mass is only an eligibility check; the L1 target is the
+    # conditional softmax over the gathered draft shortlist.
     conditional = torch.softmax(teacher_candidate_logits.float(), dim=-1)
     l1_mask = mass > mass_threshold
     l1_per = (
         (torch.softmax(scores, dim=-1) - conditional).abs().sum(-1) * l1_mask
     )
-    ce_per = ce_per.reshape(shape)
-    l1_per = l1_per.reshape(shape)
-    weights = proposal_weights.reshape(shape)
-    ce_mask = ce_mask.reshape(shape)
-    l1_mask = l1_mask.reshape(shape)
-    supervised = proposal_supervised.reshape(shape).float()
-    reduce_dims = tuple(range(1, len(shape)))
-    ce_mass_seq = (ce_mask * weights).sum(dim=reduce_dims)
-    l1_mass_seq = (l1_mask * weights).sum(dim=reduce_dims)
-    ce_sum_seq = (ce_per * weights).sum(dim=reduce_dims)
-    l1_sum_seq = (l1_per * weights).sum(dim=reduce_dims)
-    ce_mean_seq = ce_sum_seq / ce_mass_seq.clamp_min(1e-12)
-    l1_mean_seq = l1_sum_seq / l1_mass_seq.clamp_min(1e-12)
-    refinement = (
-        (ce_weight * ce_mean_seq + (1 - ce_weight) * l1_mean_seq)
-        * supervised.sum(dim=reduce_dims)
-    ).sum()
-    ce_sum = ce_sum_seq.sum()
-    l1_sum = l1_sum_seq.sum()
-    ce_mass = ce_mass_seq.sum()
-    l1_mass = l1_mass_seq.sum()
+    ce_mass = (ce_mask * proposal_weights).sum()
+    l1_mass = (l1_mask * proposal_weights).sum()
+    ce_sum = (ce_per * proposal_weights).sum()
+    l1_sum = (l1_per * proposal_weights).sum()
     ce_mean = ce_sum / ce_mass.clamp_min(1e-12)
     l1_mean = l1_sum / l1_mass.clamp_min(1e-12)
+    refinement = (
+        ce_weight * ce_mean + (1 - ce_weight) * l1_mean
+    ) * proposal_supervised.float().sum()
     return (refinement, ce_sum, l1_sum, ce_mass, l1_mass, ce_mean, l1_mean)
 
 
@@ -302,7 +285,6 @@ class DSpineModel(DFlashModel):
             proposal_labels=proposal_labels,
             proposal_weights=proposal_weights,
             proposal_supervised=proposal_supervised,
-            sequence_shape=(bsz, n_blocks),
             ce_weight=config.ce_weight,
             mass_threshold=config.candidate_mass_threshold,
         )
@@ -356,8 +338,8 @@ class DSpineModel(DFlashModel):
         components = {
             "dspine/backbone_ce": (ce.detach(), token_denominator.detach()),
             "dspine/backbone_l1": (l1.detach(), token_denominator.detach()),
-            "dspine/refinement_ce": (ref_ce_sum, ref_ce_mass),
-            "dspine/refinement_l1": (ref_l1_sum, ref_l1_mass),
+            "dspine/refinement_ce": (ref_ce_sum.detach(), ref_ce_mass),
+            "dspine/refinement_l1": (ref_l1_sum.detach(), ref_l1_mass),
             "dspine/refinement_loss": (refinement.detach(), sequence_denominator),
             "dspine/refinement_ce_mean": (ref_ce_mean.detach(), torch.tensor(1.0, device=device)),
             "dspine/refinement_l1_mean": (ref_l1_mean.detach(), torch.tensor(1.0, device=device)),
