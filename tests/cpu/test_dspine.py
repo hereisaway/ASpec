@@ -453,6 +453,38 @@ def test_refinement_uses_microbatch_wide_means_with_uneven_coverage():
     torch.testing.assert_close(result[0], expected)
 
 
+def test_alignment_coefficient_is_additive_across_microbatches():
+    model = make_model()
+    inputs = make_inputs(batch=2)
+    anchors = torch.tensor([[2, 6], [3, 7]])
+    keep = torch.ones_like(anchors, dtype=torch.bool)
+    keys = [name for name in inputs if name != "lm_head_weight"]
+
+    def run(rows, batch_anchors, batch_keep, coefficient):
+        data = {
+            name: (inputs[name] if rows is None else inputs[name][rows])
+            for name in keys
+        }
+        data["lm_head_weight"] = inputs["lm_head_weight"]
+        return model(
+            **data, injected_anchors=batch_anchors,
+            injected_keep_mask=batch_keep, global_step=0, total_steps=1,
+            alignment_ce=torch.tensor(coefficient),
+        )[-1]
+
+    combined = run(None, anchors, keep, 0.7)
+    combined_low = run(None, anchors, keep, 0.2)
+    first = run(slice(0, 1), anchors[:1], keep[:1], 0.7)
+    first_low = run(slice(0, 1), anchors[:1], keep[:1], 0.2)
+    second = run(slice(1, 2), anchors[1:], keep[1:], 0.7)
+    second_low = run(slice(1, 2), anchors[1:], keep[1:], 0.2)
+    torch.testing.assert_close(
+        combined[0] - combined_low[0],
+        (first[0] - first_low[0]) + (second[0] - second_low[0]),
+        atol=1e-6, rtol=1e-6,
+    )
+
+
 def test_gradient_checkpointing_calls_the_parent_layer_hook(monkeypatch):
     model = make_model()
     model.train()
