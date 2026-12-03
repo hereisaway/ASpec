@@ -14,21 +14,76 @@
 
 # Adapted from Speculators MTP (7ec7aba9450b533334e8f7992baf4e93be3c1a57).
 # Native decoder, normalization and rotary mathematics use official Transformers.
-"""Native Qwen3.5 Dense MTP assets, not an independently initialized EAGLE."""
+"""Native Qwen3.5 Dense/MoE MTP assets, not an independently initialized EAGLE."""
 
 import copy
+from collections.abc import Mapping
 
 import torch
 from torch import nn
 from transformers import PretrainedConfig
-from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
-from transformers.models.qwen3_5.modeling_qwen3_5 import (
-    Qwen3_5DecoderLayer,
-    Qwen3_5RMSNorm,
-    Qwen3_5TextRotaryEmbedding,
-)
 
 from aspec.models.draft.base import Eagle3DraftModel, load_tensor_from_pretrained
+
+_NATIVE_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
+
+
+def _unwrap_native_config(native_config):
+    if not isinstance(native_config, Mapping):
+        raise ValueError("Native MTP requires a native text config mapping")
+    native = copy.deepcopy(dict(native_config))
+    if native.get("model_type") == "qwen3_5_moe":
+        text = native.get("text_config")
+        if not isinstance(text, Mapping):
+            raise ValueError("Native MTP requires the Qwen3.5 MoE text_config")
+        native = copy.deepcopy(dict(text))
+    if native.get("model_type") not in _NATIVE_MODEL_TYPES:
+        raise ValueError(
+            "Native MTP currently requires a Qwen3.5 Dense or MoE text config; "
+            f"got {native.get('model_type')!r}"
+        )
+    return native
+
+
+def _native_classes(model_type):
+    if model_type == "qwen3_5_text":
+        from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+        from transformers.models.qwen3_5.modeling_qwen3_5 import (
+            Qwen3_5DecoderLayer,
+            Qwen3_5RMSNorm,
+            Qwen3_5TextRotaryEmbedding,
+        )
+
+        return Qwen3_5TextConfig, Qwen3_5DecoderLayer, Qwen3_5RMSNorm, Qwen3_5TextRotaryEmbedding
+    if model_type == "qwen3_5_moe_text":
+        from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+            Qwen3_5MoeDecoderLayer,
+            Qwen3_5MoeRMSNorm,
+            Qwen3_5MoeTextRotaryEmbedding,
+        )
+
+        return (Qwen3_5MoeTextConfig, Qwen3_5MoeDecoderLayer,
+                Qwen3_5MoeRMSNorm, Qwen3_5MoeTextRotaryEmbedding)
+    raise ValueError(f"Unsupported native MTP model type: {model_type!r}")
+
+
+def _initialize_native_moe(midlayer, native):
+    """Mirror the official PreTrainedModel init for fused expert/router tensors."""
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+        Qwen3_5MoeExperts,
+        Qwen3_5MoeSparseMoeBlock,
+    )
+
+    with torch.no_grad():
+        for module in midlayer.modules():
+            if isinstance(module, Qwen3_5MoeExperts):
+                if not module.gate_up_proj.is_meta:
+                    nn.init.normal_(module.gate_up_proj, mean=0.0, std=native.initializer_range)
+                    nn.init.normal_(module.down_proj, mean=0.0, std=native.initializer_range)
+            elif isinstance(module, Qwen3_5MoeSparseMoeBlock):
+                if not module.gate.weight.is_meta:
+                    nn.init.normal_(module.gate.weight, mean=0.0, std=native.initializer_range)
 
 
 class NativeMTPConfig(PretrainedConfig):
@@ -36,15 +91,23 @@ class NativeMTPConfig(PretrainedConfig):
     has_no_defaults_at_init = True
 
     def __init__(self, native_config=None, **kwargs):
-        if native_config is None or native_config.get("model_type") != "qwen3_5_text":
-            raise ValueError("Native MTP currently requires a Qwen3.5 Dense text config")
-        native = copy.deepcopy(native_config)
+        native = _unwrap_native_config(native_config)
+        is_moe = native["model_type"] == "qwen3_5_moe_text"
         if native.get("mtp_use_dedicated_embeddings", False):
             raise ValueError("Native MTP dedicated embeddings are not the shared-embedding recipe")
-        if kwargs.get("ffn_type", "dense") != "dense" or kwargs.get("lm_head_rank_divisor"):
-            raise ValueError("Native Qwen3.5 Dense MTP cannot replace its native FFN or frozen output head")
+        expected_ffn = "moe" if is_moe else "dense"
+        if kwargs.get("ffn_type", expected_ffn) != expected_ffn or kwargs.get("lm_head_rank_divisor"):
+            raise ValueError("Native MTP cannot replace its native FFN or frozen output head")
         if native.get("mtp_num_hidden_layers", 1) != 1:
             raise ValueError("Native Qwen3.5 MTP checkpoint must contain its single native prediction layer")
+        if is_moe:
+            for key in ("num_experts", "num_experts_per_tok", "moe_intermediate_size",
+                        "shared_expert_intermediate_size"):
+                value = native.get(key)
+                if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                    raise ValueError("Native MTP MoE requires a positive native " + key)
+            if native["num_experts_per_tok"] > native["num_experts"]:
+                raise ValueError("Native MTP MoE top-k exceeds its routed expert count")
         # RoPE belongs to the native text config. Accept an identical alias,
         # but do not duplicate MRoPE fields into generic HF rope validation.
         if "rope_parameters" in kwargs and kwargs.pop("rope_parameters") != native.get("rope_parameters"):
@@ -82,7 +145,10 @@ class NativeMTPDraftModel(Eagle3DraftModel):
         super().__init__(config)
         if attention_backend not in {"sdpa", "fa4"}:
             raise NotImplementedError("Native MTP requires official SDPA or FA4 THD execution")
-        native = Qwen3_5TextConfig(**config.native_config)
+        config_cls, decoder_cls, norm_cls, rotary_cls = _native_classes(
+            config.native_config["model_type"]
+        )
+        native = config_cls(**config.native_config)
         native._attn_implementation = "sdpa"
         self.attention_backend = attention_backend
         if attention_backend == "fa4":
@@ -99,12 +165,14 @@ class NativeMTPDraftModel(Eagle3DraftModel):
         self.target_vocab_size = self.vocab_size = native.vocab_size
         self.embed_tokens = nn.Embedding(native.vocab_size, native.hidden_size)
         self.lm_head = nn.Linear(native.hidden_size, native.vocab_size, bias=False)
-        self.pre_fc_norm_embedding = Qwen3_5RMSNorm(native.hidden_size, native.rms_norm_eps)
-        self.pre_fc_norm_hidden = Qwen3_5RMSNorm(native.hidden_size, native.rms_norm_eps)
+        self.pre_fc_norm_embedding = norm_cls(native.hidden_size, native.rms_norm_eps)
+        self.pre_fc_norm_hidden = norm_cls(native.hidden_size, native.rms_norm_eps)
         self.fc = nn.Linear(native.hidden_size * 2, native.hidden_size, bias=False)
-        self.midlayer = Qwen3_5DecoderLayer(native, full_layers[-1])
-        self.norm = Qwen3_5RMSNorm(native.hidden_size, native.rms_norm_eps)
-        self.rotary_emb = Qwen3_5TextRotaryEmbedding(native)
+        self.midlayer = decoder_cls(native, full_layers[-1])
+        if config.native_config["model_type"] == "qwen3_5_moe_text":
+            _initialize_native_moe(self.midlayer, native)
+        self.norm = norm_cls(native.hidden_size, native.rms_norm_eps)
+        self.rotary_emb = rotary_cls(native)
         self.norm_output = False
         self.freeze_embedding()
         self.freeze_lm_head()
