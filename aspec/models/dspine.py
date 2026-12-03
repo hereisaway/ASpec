@@ -48,8 +48,8 @@ def refinement_loss(
     l1_mass = (l1_mask * proposal_weights).sum()
     ce_sum = (ce_per * proposal_weights).sum()
     l1_sum = (l1_per * proposal_weights).sum()
-    ce_mean = ce_sum / ce_mass.clamp_min(1e-12)
-    l1_mean = l1_sum / l1_mass.clamp_min(1e-12)
+    ce_mean = ce_sum / ce_mass.where(ce_mass > 0, torch.ones_like(ce_mass))
+    l1_mean = l1_sum / l1_mass.where(l1_mass > 0, torch.ones_like(l1_mass))
     refinement = (
         ce_weight * ce_mean + (1 - ce_weight) * l1_mean
     ) * proposal_supervised.float().sum()

@@ -426,7 +426,12 @@ def test_adjacent_injection_uses_current_replacement_layer_count():
 
 def test_refinement_uses_microbatch_wide_means_with_uneven_coverage():
     # Two sequences; sequence 0 covers both proposals, sequence 1 covers one.
-    scores = torch.tensor([[[2.0, 0.0], [2.0, 0.0]], [[2.0, 0.0], [0.0, 2.0]]])
+    # The lone hit in sequence 1 has scores [0, 2] against label 0, so the
+    # microbatch-wide mean differs from a per-sequence reduction.
+    scores = torch.tensor(
+        [[[2.0, 0.0], [2.0, 0.0]], [[0.0, 2.0], [0.0, 2.0]]],
+        requires_grad=True,
+    )
     candidates = torch.tensor([[[0, 1], [0, 1]], [[0, 1], [0, 1]]])
     teacher_logits = torch.tensor([
         [[2.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
@@ -446,11 +451,44 @@ def test_refinement_uses_microbatch_wide_means_with_uneven_coverage():
     )
     covered = candidates == labels.unsqueeze(-1)
     safe_labels = torch.where(covered.any(-1), labels, torch.zeros_like(labels))
+    ref_scores = scores.detach().clone().requires_grad_(True)
     ce = torch.nn.functional.cross_entropy(
-        scores.reshape(-1, 2), safe_labels.reshape(-1), reduction="none"
+        ref_scores.reshape(-1, 2), safe_labels.reshape(-1), reduction="none"
     ).reshape(2, 2) * covered.any(-1)
     expected = (ce.sum() / covered.any(-1).sum()) * supervised.sum()
     torch.testing.assert_close(result[0], expected)
+    result[0].backward()
+    expected.backward()
+    torch.testing.assert_close(scores.grad, ref_scores.grad)
+
+
+def test_refinement_keeps_tiny_positive_weight_denominator():
+    # Only the second proposal is eligible with weight exp(-32); the mean must
+    # not be rescaled by a fixed epsilon floor.
+    scores = torch.tensor([[[0.0, 2.0], [0.0, 2.0]]])
+    candidates = torch.tensor([[[0, 1], [0, 1]]])
+    target_candidates = torch.tensor([[[0.01, 0.01], [0.1, 0.9]]])
+    teacher_candidate_logits = torch.zeros(1, 2, 2)
+    labels = torch.tensor([[2, 1]])
+    supervised = torch.tensor([[1.0, 1.0]])
+    tiny = torch.exp(torch.tensor(-32.0))
+
+    def run(weight):
+        return refinement_loss(
+            scores=scores, candidates=candidates,
+            target_candidates=target_candidates,
+            teacher_candidate_logits=teacher_candidate_logits,
+            proposal_labels=labels,
+            proposal_weights=torch.tensor([[1.0, weight]], dtype=torch.float32),
+            proposal_supervised=supervised,
+            ce_weight=0.5, mass_threshold=0.5,
+        )
+
+    full = run(torch.tensor(1.0))
+    scaled = run(tiny)
+    torch.testing.assert_close(scaled[0], full[0])
+    torch.testing.assert_close(scaled[5], full[5])
+    torch.testing.assert_close(scaled[6], full[6])
 
 
 def test_alignment_coefficient_is_additive_across_microbatches():
