@@ -491,6 +491,26 @@ def test_refinement_keeps_tiny_positive_weight_denominator():
     torch.testing.assert_close(scaled[6], full[6])
 
 
+def test_refinement_backward_stays_finite_for_tiny_eligible_weight():
+    # A single hit at depth 100 has weight exp(-100) ~ 3.8e-44 in float32.
+    # Dividing the weighted sum by it in backward overflows; normalizing the
+    # non-differentiable weights first keeps the gradient finite.
+    scores = torch.tensor([[[0.0, 2.0]]], requires_grad=True)
+    weight = torch.exp(torch.tensor(-100.0))
+    result = refinement_loss(
+        scores=scores,
+        candidates=torch.tensor([[[0, 1]]]),
+        target_candidates=torch.tensor([[[0.1, 0.9]]]),
+        teacher_candidate_logits=torch.zeros(1, 1, 2),
+        proposal_labels=torch.tensor([[1]]),
+        proposal_weights=torch.tensor([[weight]]),
+        proposal_supervised=torch.tensor([[1.0]]),
+        ce_weight=0.5, mass_threshold=0.5,
+    )
+    result[0].backward()
+    assert torch.isfinite(scores.grad).all()
+
+
 def test_alignment_coefficient_is_additive_across_microbatches():
     model = make_model()
     inputs = make_inputs(batch=2)
