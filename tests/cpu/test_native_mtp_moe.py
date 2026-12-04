@@ -224,3 +224,23 @@ def test_native_moe_loader_rejects_extra_prediction_layers(tmp_path):
     write_target(target, state)
     with pytest.raises(ValueError, match="exactly one native prediction layer"):
         model().initialize_native_weights(str(target))
+
+
+def test_native_moe_loader_rejects_a_different_rope_config(tmp_path):
+    source = model()
+    config = native_config()
+    config["rope_parameters"] = {
+        **config["rope_parameters"], "rope_theta": 17000
+    }
+    target = tmp_path / "target"
+    write_target(target, source.state_dict_for_serving(), config)
+    with pytest.raises(ValueError, match="rope_parameters"):
+        model().initialize_native_weights(str(target))
+
+
+def test_list_tensor_keys_reads_legacy_bin_metadata(tmp_path):
+    from aspec.models.checkpoint import list_tensor_keys_from_pretrained
+
+    torch.save({"a": torch.ones(2), "b": torch.zeros(3)},
+               str(tmp_path / "pytorch_model.bin"))
+    assert list_tensor_keys_from_pretrained(str(tmp_path)) == {"a", "b"}

@@ -216,7 +216,7 @@ class NativeMTPDraftModel(Eagle3DraftModel):
             "num_attention_heads", "num_key_value_heads", "head_dim",
             "num_experts", "num_experts_per_tok", "moe_intermediate_size",
             "shared_expert_intermediate_size", "mtp_num_hidden_layers",
-            "mtp_use_dedicated_embeddings",
+            "mtp_use_dedicated_embeddings", "rope_parameters",
         ):
             if key in native and text.get(key) != native[key]:
                 raise ValueError(

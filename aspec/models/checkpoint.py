@@ -54,7 +54,7 @@ def list_tensor_keys_from_pretrained(model_path: str) -> set[str]:
 
     pytorch_model_path = os.path.join(model_path, "pytorch_model.bin")
     if os.path.exists(pytorch_model_path):
-        return set(torch.load(pytorch_model_path, map_location="cpu"))
+        return set(torch.load(pytorch_model_path, map_location="meta"))
 
     raise FileNotFoundError(
         f"No index.json, model.safetensors or pytorch_model.bin found in {model_path}"
