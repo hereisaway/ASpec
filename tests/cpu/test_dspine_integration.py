@@ -21,6 +21,7 @@ from aspec.planning import (
     _runtime_values,
     compile_execution_plan,
 )
+from aspec.training import dflash_trainer as dflash_trainer_module
 from aspec.training import dspine_trainer as dspine_trainer_module
 from aspec.training.checkpoint import (
     _logical_training_topology,
@@ -420,6 +421,37 @@ def test_train_core_defers_prepass_timing_until_sync(monkeypatch, perf):
     expected_seconds = 0.1 if perf else 0.0
     assert trainer._window_prepass_seconds == pytest.approx(expected_seconds)
     assert trainer._pending_prepass_events is None
+
+
+def test_loss_component_reducer_keeps_tiny_positive_weight(monkeypatch):
+    trainer = _mount_trainer(monkeypatch, _trainer_args())
+    weight = torch.exp(torch.tensor(-16.0))
+    steps = [
+        {"dspine/refinement_ce": (torch.tensor(2.0) * weight, weight.clone())}
+    ]
+    reduced = trainer._reduce_loss_components(steps, "train/")
+    assert reduced["train/dspine/refinement_ce"] == pytest.approx(2.0, rel=1e-5)
+
+
+def test_eval_log_uses_final_objective(monkeypatch):
+    logs = []
+    monkeypatch.setattr(dflash_trainer_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dflash_trainer_module.logger, "info", logs.append)
+    fake = SimpleNamespace()
+    fake._eval_cache = [{"x": 1}]
+    fake.args = SimpleNamespace(micro_batch_size=1)
+    fake.model = SimpleNamespace(eval=lambda: None, train=lambda: None)
+    fake._eval_collator = lambda chunk: {"x": 1}
+    fake.eval_forward = lambda batch: {}
+    fake._aggregate_eval_metrics = lambda all_metrics: {
+        "eval/avg_loss": 1.75,
+        "eval/avg_acc": 0.5,
+        "eval/sim_acc_len": 2.0,
+    }
+    fake._prediction_metric_prefix = lambda: ""
+    DFlashTrainer.eval_from_cache(fake)
+    assert any("loss=1.7500" in message for message in logs)
+    assert not any("loss=0.0000" in message for message in logs)
 
 
 def test_dspine_loss_components_pool_like_the_objective(monkeypatch):
