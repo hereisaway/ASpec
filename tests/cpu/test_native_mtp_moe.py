@@ -157,6 +157,22 @@ def test_native_moe_ce_and_gradients_match_explicit_teacher_forcing():
             assert actual.grad is target.grad is None, name
 
 
+def test_native_moe_feature_status_does_not_require_eagle_fields():
+    from types import SimpleNamespace
+
+    from aspec.training.mtp_trainer import MTPTrainer
+
+    trainer = object.__new__(MTPTrainer)
+    trainer.data_fetcher = None
+    trainer.args = SimpleNamespace(mtp_steps=3, gradient_checkpointing=True,
+                                   attention_backend="sdpa",
+                                   draft_context_parallel_size=1)
+    trainer.dp_rank = trainer.cache_rank = trainer.cp_rank = 0
+    status = trainer.get_feature_contract_status()
+    assert status["mtp_steps"] == 3
+    assert status["mtp_gradient_checkpointing"] is True
+
+
 def test_qwen36_moe_config_builds_the_fused_expert_predictor():
     raw = json.loads((ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json").read_text())
     config = NativeMTPConfig.from_dict(raw)

@@ -19,12 +19,20 @@ from types import SimpleNamespace
 from aspec.models.mtp import MTPModel
 from aspec.training import checkpoint
 from aspec.training.eagle3_trainer import Eagle3Trainer
+from aspec.training.trainer import Trainer
 
 
 class MTPTrainer(Eagle3Trainer):
     def _create_training_model(self, draft_model):
         return MTPModel(draft_model, length=self.args.mtp_steps,
                         gradient_checkpointing=self.args.gradient_checkpointing)
+
+    def get_feature_contract_status(self):
+        # Native MTP has no EAGLE suffix cache or loss checkpoint switch.
+        status = dict(Trainer.get_feature_contract_status(self))
+        status["mtp_steps"] = self.args.mtp_steps
+        status["mtp_gradient_checkpointing"] = bool(self.args.gradient_checkpointing)
+        return status
 
     def _load_algorithm_weights(self, draft_model, target_model_path):
         if not (getattr(self.args, "initial_draft_model_path", None)
