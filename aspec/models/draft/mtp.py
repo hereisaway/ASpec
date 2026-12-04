@@ -23,7 +23,11 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
-from aspec.models.draft.base import Eagle3DraftModel, load_tensor_from_pretrained
+from aspec.models.checkpoint import (
+    list_tensor_keys_from_pretrained,
+    load_tensor_from_pretrained,
+)
+from aspec.models.draft.base import Eagle3DraftModel
 
 _NATIVE_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
 
@@ -36,6 +40,11 @@ def _unwrap_native_config(native_config):
         text = native.get("text_config")
         if not isinstance(text, Mapping):
             raise ValueError("Native MTP requires the Qwen3.5 MoE text_config")
+        if text.get("model_type") != "qwen3_5_moe_text":
+            raise ValueError(
+                "Outer Qwen3.5 MoE config requires "
+                "text_config.model_type='qwen3_5_moe_text'"
+            )
         native = copy.deepcopy(dict(text))
     if native.get("model_type") not in _NATIVE_MODEL_TYPES:
         raise ValueError(
@@ -172,10 +181,23 @@ class NativeMTPDraftModel(Eagle3DraftModel):
         if config.native_config["model_type"] == "qwen3_5_moe_text":
             _initialize_native_moe(self.midlayer, native)
         self.norm = norm_cls(native.hidden_size, native.rms_norm_eps)
+        self._rotary_cls = rotary_cls
         self.rotary_emb = rotary_cls(native)
         self.norm_output = False
         self.freeze_embedding()
         self.freeze_lm_head()
+
+    def _apply(self, fn, recurse=True):
+        result = super()._apply(fn, recurse=recurse)
+        if hasattr(self, "_rotary_cls"):
+            # HF rotary buffers are non-persistent but still follow dtype casts.
+            # Rebuild in FP32 on the final device so BF16 training does not round
+            # the RoPE frequencies and change routing/token predictions.
+            with torch.no_grad():
+                self.rotary_emb = self._rotary_cls(
+                    self.native, device=self.embed_tokens.weight.device
+                )
+        return result
 
     @staticmethod
     def native_key(name):
@@ -183,9 +205,43 @@ class NativeMTPDraftModel(Eagle3DraftModel):
             return "mtp.layers.0." + name.removeprefix("midlayer.")
         return "mtp." + name
 
+    def _validate_native_checkpoint(self, target_model_path):
+        from transformers import AutoConfig
+
+        target = AutoConfig.from_pretrained(target_model_path).to_dict()
+        text = target.get("text_config", target)
+        native = self.config.native_config
+        for key in (
+            "model_type", "hidden_size", "num_hidden_layers", "vocab_size",
+            "num_attention_heads", "num_key_value_heads", "head_dim",
+            "num_experts", "num_experts_per_tok", "moe_intermediate_size",
+            "shared_expert_intermediate_size", "mtp_num_hidden_layers",
+            "mtp_use_dedicated_embeddings",
+        ):
+            if key in native and text.get(key) != native[key]:
+                raise ValueError(
+                    f"Native MTP checkpoint {key} disagrees with its config: "
+                    f"requested={native[key]!r}, checkpoint={text.get(key)!r}"
+                )
+        expected = {
+            self.native_key(name) for name in self.state_dict()
+            if name not in {"embed_tokens.weight", "lm_head.weight"}
+        }
+        actual = {
+            key for key in list_tensor_keys_from_pretrained(target_model_path)
+            if key.startswith("mtp.")
+        }
+        if actual != expected:
+            raise ValueError(
+                "Native MTP checkpoint must contain exactly one native prediction layer: "
+                f"missing={sorted(expected - actual)}, "
+                f"unexpected={sorted(actual - expected)}"
+            )
+
     @torch.no_grad()
     def initialize_native_weights(self, target_model_path):
         """Load only native MTP tensors, never the full verifier transformer."""
+        self._validate_native_checkpoint(target_model_path)
         state = self.state_dict()
         for name, destination in state.items():
             if name in {"embed_tokens.weight", "lm_head.weight"}:

@@ -22,9 +22,11 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from aspec.config.train_config import load_config
 from aspec.models.draft import AutoDraftModelConfig, AutoEagle3DraftModel
 from aspec.models.draft.mtp import NativeMTPConfig, NativeMTPDraftModel
 from aspec.models.mtp import MTPModel, mtp_step_weights
+from aspec.planning import PlanCompileError, compile_execution_plan
 
 ROOT = Path(__file__).parents[2]
 
@@ -49,6 +51,12 @@ def model():
     return NativeMTPDraftModel(NativeMTPConfig(native_config=native_config()))
 
 
+def write_target(path, state, config=None):
+    path.mkdir()
+    save_file(state, str(path / "model.safetensors"))
+    (path / "config.json").write_text(json.dumps(config or native_config()))
+
+
 def test_native_moe_dispatch_uses_the_native_moe_predictor():
     config = AutoDraftModelConfig.from_dict({"architectures": ["NativeMTPDraftModel"],
                                              "native_config": native_config()})
@@ -70,6 +78,27 @@ def test_native_moe_accepts_the_outer_vlm_config():
                                             "vision_config": {"model_type": "unused"}})
     assert config.native_config["model_type"] == "qwen3_5_moe_text"
     assert config.native_config["num_experts"] == 4
+
+
+def test_native_moe_outer_config_requires_a_moe_text_config():
+    text = native_config()
+    text["model_type"] = "qwen3_5_text"
+    with pytest.raises(ValueError, match="text_config.model_type"):
+        NativeMTPConfig(native_config={"model_type": "qwen3_5_moe", "text_config": text})
+
+
+def test_native_moe_rope_frequencies_stay_fp32_after_bfloat16_cast():
+    draft = model()
+    expected = type(draft.rotary_emb)(draft.native).inv_freq.clone()
+    assert expected.dtype == torch.float32
+    cast = copy.deepcopy(draft).to(torch.bfloat16)
+    assert cast.rotary_emb.inv_freq.dtype == torch.float32
+    torch.testing.assert_close(cast.rotary_emb.inv_freq, expected, rtol=0, atol=0)
+    config = AutoDraftModelConfig.from_dict({"architectures": ["NativeMTPDraftModel"],
+                                             "native_config": native_config()})
+    auto = AutoEagle3DraftModel.from_config(config, torch_dtype=torch.bfloat16)
+    assert auto.rotary_emb.inv_freq.dtype == torch.float32
+    torch.testing.assert_close(auto.rotary_emb.inv_freq, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("change, match", [
@@ -142,15 +171,56 @@ def test_qwen36_moe_config_builds_the_fused_expert_predictor():
     assert state["midlayer.mlp.gate.weight"].shape == (256, 2048)
 
 
+def test_native_moe_plan_fails_closed_until_its_structure_is_described(tmp_path, monkeypatch):
+    native = json.loads(
+        (ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json").read_text()
+    )["native_config"]
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.json").write_text(json.dumps({
+        "model_type": "qwen3_5_moe",
+        "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+        "text_config": native,
+    }))
+    monkeypatch.setenv("ASPEC_TARGET_MODEL", str(target))
+    config = load_config(str(ROOT / "configs/recipes/qwen3_5_9b_mtp.yaml"),
+                         save_snapshot=False)
+    config.model.target_model_path = str(target)
+    config.model.draft_model_config = str(
+        ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json"
+    )
+    with pytest.raises(PlanCompileError, match="Native MoE MTP"):
+        compile_execution_plan(config)
+
+
 def test_native_moe_initialize_native_weights_roundtrip(tmp_path):
     torch.manual_seed(93)
     source = model()
     target = tmp_path / "target"
-    target.mkdir()
-    save_file(source.state_dict_for_serving(), str(target / "model.safetensors"))
+    write_target(target, source.state_dict_for_serving())
     extracted = model()
     extracted.initialize_native_weights(str(target))
     for key, value in source.state_dict().items():
         if key in {"embed_tokens.weight", "lm_head.weight"}:
             continue
         torch.testing.assert_close(extracted.state_dict()[key], value, rtol=0, atol=0)
+
+
+def test_native_moe_loader_rejects_a_different_routing_config(tmp_path):
+    source = model()
+    config = native_config()
+    config["num_experts_per_tok"] = 1
+    target = tmp_path / "target"
+    write_target(target, source.state_dict_for_serving(), config)
+    with pytest.raises(ValueError, match="num_experts_per_tok"):
+        model().initialize_native_weights(str(target))
+
+
+def test_native_moe_loader_rejects_extra_prediction_layers(tmp_path):
+    source = model()
+    state = source.state_dict_for_serving()
+    state["mtp.layers.1.mlp.gate.weight"] = torch.zeros(4, 16)
+    target = tmp_path / "target"
+    write_target(target, state)
+    with pytest.raises(ValueError, match="exactly one native prediction layer"):
+        model().initialize_native_weights(str(target))

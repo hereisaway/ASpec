@@ -303,6 +303,11 @@ def _load_draft_descriptor(config: DictConfig) -> dict[str, Any]:
             raw = NativeMTPConfig.from_dict(raw).to_dict()
         except (ValueError, TypeError) as exc:
             raise PlanCompileError(str(exc)) from exc
+        if (raw.get("native_config") or {}).get("model_type") == "qwen3_5_moe_text":
+            raise PlanCompileError(
+                "Native MoE MTP planning is not enabled until its routed/shared "
+                "expert structure is described"
+            )
         steps = _select(config, "training.mtp_steps")
         beta = _select(config, "training.mtp_step_weight_beta")
         if type(steps) is not int or steps <= 0:
