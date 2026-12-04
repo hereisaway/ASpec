@@ -468,6 +468,8 @@ class DFlashTrainer(Trainer):
                 raise ValueError("Target-side MTP conditioning requires aligned mtp_hidden_states")
             prefix_kwargs["draft_prefix"] = MTPPrefix(mtp[:, 1:].to(device, non_blocking=True).detach())
 
+        model_kwargs = self._model_forward_kwargs()
+
         (
             loss,
             accuracy,
@@ -489,6 +491,7 @@ class DFlashTrainer(Trainer):
             packed_document_lengths=batch.get("packed_document_lengths"),
             attention_mask=attention_mask,
             **prefix_kwargs,
+            **model_kwargs,
         )
 
         return (
@@ -500,6 +503,10 @@ class DFlashTrainer(Trainer):
             loss_components,
             loss_terms,
         )
+
+    def _model_forward_kwargs(self) -> dict:
+        """Extra kwargs for the training wrapper (subclass hook)."""
+        return {}
 
     def _backward(self, loss: torch.Tensor, accumulation_steps: int = 1) -> torch.Tensor:
         scaled_loss = loss / accumulation_steps

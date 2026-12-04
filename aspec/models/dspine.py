@@ -67,6 +67,12 @@ class DSpineModel(DFlashModel):
 
     _materialize_cpu_block_mask = True
 
+    @property
+    def uses_target_hidden_states(self) -> bool:
+        # DSpine always needs the Target post-norm state for its teacher
+        # distribution, even though it replaces the DFlash L1 term.
+        return True
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         config = getattr(self.draft_model, "config", None)

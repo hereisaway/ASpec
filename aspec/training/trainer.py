@@ -681,7 +681,10 @@ class Trainer(abc.ABC):
         _set_grad_sync = getattr(_model, "set_requires_gradient_sync", None)
         _no_sync = getattr(_model, "no_sync", None) if _set_grad_sync is None else None
 
-        batches = self.prof.iterate_train_actor(self._iter_batches_from_queue(num_batches))
+        batches = self._prepare_train_window(
+            self._iter_batches_from_queue(num_batches), step, num_batches
+        )
+        batches = self.prof.iterate_train_actor(batches)
         for batch_idx, batch in enumerate(batches):
             is_last = batch_idx == num_batches - 1
             work_items = batch.pop("_aspec_work", None)
@@ -776,6 +779,10 @@ class Trainer(abc.ABC):
 
     def _iter_batches_from_queue(self, num_batches: int):
         yield from itertools.islice(self.data_fetcher, num_batches)
+
+    def _prepare_train_window(self, batches, step: int, num_batches: int):
+        """Hook for trainers that need to inspect an accumulation window first."""
+        return batches
 
     # ------------------------------------------------------------------
     # Checkpointing & persistence
