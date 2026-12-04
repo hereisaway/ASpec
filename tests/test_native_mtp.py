@@ -136,6 +136,7 @@ def test_extract_native_tensors_and_strict_export_roundtrip(tmp_path, monkeypatc
     target = tmp_path / "target"
     target.mkdir()
     save_file(original, str(target / "model.safetensors"))
+    (target / "config.json").write_text(json.dumps(native_config()))
     extracted = model()
     extracted.initialize_native_weights(str(target))
     for key, value in source.state_dict().items():

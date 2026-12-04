@@ -34,6 +34,33 @@ from huggingface_hub import snapshot_download
 from safetensors import safe_open
 
 
+def list_tensor_keys_from_pretrained(model_path: str) -> set[str]:
+    """List tensor keys without loading tensor payloads."""
+    if not os.path.exists(model_path):
+        return list_tensor_keys_from_pretrained(snapshot_download(repo_id=model_path))
+
+    glob_path = os.path.join(model_path, "*.index.json")
+    index_json_path = glob.glob(glob_path)
+    if len(index_json_path) == 1:
+        with open(index_json_path[0], "r") as f:
+            return set(json.load(f)["weight_map"])
+    if len(index_json_path) > 1:
+        raise FileNotFoundError(f"Multiple index.json files found in {model_path}")
+
+    safetensors_path = os.path.join(model_path, "model.safetensors")
+    if os.path.exists(safetensors_path):
+        with safe_open(safetensors_path, framework="pt") as f:
+            return set(f.keys())
+
+    pytorch_model_path = os.path.join(model_path, "pytorch_model.bin")
+    if os.path.exists(pytorch_model_path):
+        return set(torch.load(pytorch_model_path, map_location="meta"))
+
+    raise FileNotFoundError(
+        f"No index.json, model.safetensors or pytorch_model.bin found in {model_path}"
+    )
+
+
 def load_tensor_from_pretrained(model_path: str, key: str) -> torch.Tensor:
     """Read a single tensor by key from an HF checkpoint directory or hub repository id."""
     if not os.path.exists(model_path):
