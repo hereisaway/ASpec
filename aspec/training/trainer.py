@@ -668,8 +668,8 @@ class Trainer(abc.ABC):
         grad_norm = None
 
         perf = self._enable_perf_metrics
+        data_time = 0.0
         if perf:
-            data_time = 0.0
             compute_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
             t_data_start = time.time()
 

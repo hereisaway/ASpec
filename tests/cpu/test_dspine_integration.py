@@ -372,7 +372,8 @@ def test_prepass_timing_is_deferred_and_skipped_without_perf():
     assert Trainer._finalize_prepass_timing(fake, False, 3.0) == 3.0
 
 
-def test_train_core_defers_prepass_timing_until_sync(monkeypatch):
+@pytest.mark.parametrize("perf", [True, False])
+def test_train_core_defers_prepass_timing_until_sync(monkeypatch, perf):
     class FakeEvent:
         def __init__(self, enable_timing=False):
             pass
@@ -391,7 +392,7 @@ def test_train_core_defers_prepass_timing_until_sync(monkeypatch):
     trainer._iter_batches_from_queue = lambda num_batches: iter(
         [{"batch": 0}, {"batch": 1}]
     )
-    trainer._enable_perf_metrics = True
+    trainer._enable_perf_metrics = perf
     trainer._work_lifecycle_enabled = False
     trainer._committed_work_by_step = {}
     trainer.global_step = 0
@@ -416,7 +417,8 @@ def test_train_core_defers_prepass_timing_until_sync(monkeypatch):
     )
 
     Trainer._train_core_from_queue(trainer, step=0, num_batches=2)
-    assert trainer._window_prepass_seconds == pytest.approx(0.1)
+    expected_seconds = 0.1 if perf else 0.0
+    assert trainer._window_prepass_seconds == pytest.approx(expected_seconds)
     assert trainer._pending_prepass_events is None
 
 
