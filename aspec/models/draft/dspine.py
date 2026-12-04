@@ -81,6 +81,17 @@ class DSpineOptions:
         return beta, self.replacement_probability * min(max(fraction, 0), 1)
 
 
+def _copy_into_tensor(target: torch.Tensor, value: torch.Tensor) -> None:
+    """Copy a replicated tensor into a possibly sharded DTensor target."""
+    try:
+        from torch.distributed.tensor import DTensor, distribute_tensor
+    except ImportError:  # pragma: no cover - older torch without DTensor
+        DTensor = None
+    if DTensor is not None and isinstance(target, DTensor):
+        value = distribute_tensor(value, target.device_mesh, target.placements)
+    target.copy_(value)
+
+
 class DSpineConfig(DFlashConfig):
     """DFlash backbone plus DSpine injection/refinement options."""
 
@@ -255,9 +266,14 @@ class DSpineDraftModel(DFlashDraftModel):
                 / values.sqrt(),
                 dim=-1,
             )
-            self.transfer_codes[start : start + len(rows)].copy_(codes.to(self.transfer_codes.dtype))
+            _copy_into_tensor(
+                self.transfer_codes[start : start + len(rows)],
+                codes.to(self.transfer_codes.dtype),
+            )
         for readout in self.injection.readouts:
-            readout.weight.copy_(directions.T.to(readout.weight.dtype))
+            _copy_into_tensor(
+                readout.weight, directions.T.to(readout.weight.dtype)
+            )
         self.transfer_ready.fill_(True)
 
     def _require_transfer_ready(self) -> None:

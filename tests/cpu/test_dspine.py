@@ -91,6 +91,7 @@ def test_forward_initializes_transfer_space_and_backpropagates():
     assert bool(model.draft_model.transfer_ready)
     assert model.draft_model.transfer_codes.shape == (32, 8)
     assert "dspine/backbone_ce" in components
+    assert "dspine/loss" in components
     assert terms[1] > 0
 
     loss.backward()

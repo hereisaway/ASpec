@@ -348,6 +348,7 @@ class DSpineModel(DFlashModel):
             (proposal_weights.new_zeros(1), count_pp)
         )
         components = {
+            "dspine/loss": (numerator.detach(), sequence_denominator),
             "dspine/backbone_ce": (ce.detach(), token_denominator.detach()),
             "dspine/backbone_l1": (l1.detach(), token_denominator.detach()),
             "dspine/refinement_ce": (ref_ce_sum.detach(), ref_ce_mass),

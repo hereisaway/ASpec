@@ -686,14 +686,12 @@ class Trainer(abc.ABC):
         )
         prepass_events = getattr(self, "_prepass_events", None)
         self._prepass_events = None
-        prepass_seconds = 0.0
-        if prepass_events is not None:
-            prepass_seconds = (
-                prepass_events[0].elapsed_time(prepass_events[1]) / 1000.0
-            )
-        self._window_prepass_seconds = prepass_seconds
-        if perf and prepass_events is not None:
-            compute_events.append(prepass_events)
+        self._window_prepass_seconds = 0.0
+        self._pending_prepass_events = (
+            prepass_events if perf and prepass_events is not None else None
+        )
+        if self._pending_prepass_events is not None:
+            compute_events.append(self._pending_prepass_events)
         batches = self.prof.iterate_train_actor(batches)
         for batch_idx, batch in enumerate(batches):
             is_last = batch_idx == num_batches - 1
@@ -706,12 +704,7 @@ class Trainer(abc.ABC):
                 step_execution_ids.extend(item["execution_id"] for item in work_items)
 
             if perf:
-                elapsed = time.time() - t_data_start
-                if batch_idx == 0:
-                    # Preparation (including any DSpine alignment prepass) is
-                    # measured separately; keep queue-fetch time here.
-                    elapsed = max(0.0, elapsed - prepass_seconds)
-                data_time += elapsed
+                data_time += time.time() - t_data_start
                 evt_start = torch.cuda.Event(enable_timing=True)
                 evt_end = torch.cuda.Event(enable_timing=True)
                 evt_start.record()
@@ -763,6 +756,7 @@ class Trainer(abc.ABC):
                 f"Training step {step} received {len(all_step_metrics)} batches; "
                 f"expected {num_batches}"
             )
+        data_time = self._finalize_prepass_timing(perf, data_time)
         self.global_step += 1
         if self._work_lifecycle_enabled:
             if self.global_step in self._committed_work_by_step:
@@ -798,6 +792,19 @@ class Trainer(abc.ABC):
     def _prepare_train_window(self, batches, step: int, num_batches: int):
         """Hook for trainers that need to inspect an accumulation window first."""
         return batches
+
+    def _finalize_prepass_timing(self, perf: bool, data_time: float) -> float:
+        """Read deferred prepass events after the window has synchronized."""
+        events = getattr(self, "_pending_prepass_events", None)
+        self._pending_prepass_events = None
+        if not perf or events is None:
+            return data_time
+        # The end event may still be queued right after preparation. Read it
+        # only here, where the existing compute events are already read, and
+        # move its time out of queue-fetch accounting.
+        prepass_start, prepass_end = events
+        self._window_prepass_seconds = prepass_start.elapsed_time(prepass_end) / 1000.0
+        return max(0.0, data_time - self._window_prepass_seconds)
 
     # ------------------------------------------------------------------
     # Checkpointing & persistence

@@ -21,12 +21,14 @@ from aspec.planning import (
     _runtime_values,
     compile_execution_plan,
 )
+from aspec.training import dspine_trainer as dspine_trainer_module
 from aspec.training.checkpoint import (
     _logical_training_topology,
     _validate_exact_resume_topology,
 )
 from aspec.training.dflash_trainer import DFlashTrainer
 from aspec.training.dspine_trainer import DSpineTrainer
+from aspec.training.trainer import Trainer
 from aspec.training.trainer_actor import _trainer_class_for_config
 
 _REPO_ROOT = Path(__file__).parents[2]
@@ -113,6 +115,7 @@ def test_plan_compiles_with_dspine_objective(tmp_path):
     plan = compile_execution_plan(config, config_path=str(_EXAMPLE), cli_args=args).to_dict()
     draft = plan["workload"]["models"]["draft"]
     assert draft["family"] == "dspine"
+    assert draft["attention"]["draft_block_attention"] == "causal"
     objective = plan["workload"]["objective"]
     assert objective["loss"] == "dspine_backbone_refinement_alignment"
     assert objective["block_size"] == 16
@@ -288,22 +291,173 @@ def test_prepare_window_copies_leased_batches_and_releases(monkeypatch):
         config=SimpleNamespace(dspine_config={"alignment_weight": 0.0})
     )
 
+    order = []
+    monkeypatch.setattr(
+        dspine_trainer_module,
+        "_synchronize_cuda_tensor_devices",
+        lambda values: order.append(("sync", list(values))),
+    )
+
     class Lease:
         def __init__(self):
             self.released = False
 
         def release(self):
             self.released = True
+            order.append(("release", None))
 
     lease = Lease()
     tensor = torch.arange(4)
     batch = {"tensor": tensor, "_mooncake_p2p_receive_lease": lease}
     prepared = trainer._prepare_train_window(iter([batch]), step=0, num_batches=1)
     assert lease.released is True
+    assert [entry[0] for entry in order] == ["sync", "release"]
     assert "_mooncake_p2p_receive_lease" not in batch
     assert "_mooncake_p2p_receive_lease" not in prepared[0]
     assert prepared[0]["tensor"].data_ptr() != tensor.data_ptr()
     torch.testing.assert_close(prepared[0]["tensor"], tensor)
+
+
+def test_alignment_window_statistic_reduces_across_dp(monkeypatch):
+    trainer = _mount_trainer(monkeypatch, _trainer_args())
+    monkeypatch.setattr(dspine_trainer_module.dist, "is_available", lambda: True)
+    monkeypatch.setattr(dspine_trainer_module.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        dspine_trainer_module.dist, "get_world_size", lambda group=None: 2
+    )
+    calls = []
+
+    def fake_all_reduce(packed, op=None, group=None):
+        calls.append((op, group))
+        packed.add_(torch.tensor([12.0, 4.0]))
+
+    monkeypatch.setattr(dspine_trainer_module.dist, "all_reduce", fake_all_reduce)
+    ce_sum, denominator_sum = trainer._reduce_window_statistic(
+        torch.tensor(2.0), torch.tensor(2.0)
+    )
+    torch.testing.assert_close(ce_sum, torch.tensor(14.0))
+    torch.testing.assert_close(denominator_sum, torch.tensor(6.0))
+    torch.testing.assert_close(ce_sum / denominator_sum, torch.tensor(14.0 / 6.0))
+    assert calls == [(dspine_trainer_module.dist.ReduceOp.SUM, None)]
+
+
+def test_prepass_timing_is_deferred_and_skipped_without_perf():
+    class Event:
+        def __init__(self, milliseconds):
+            self.milliseconds = milliseconds
+            self.calls = 0
+
+        def elapsed_time(self, other):
+            self.calls += 1
+            return self.milliseconds
+
+    start = Event(200.0)
+    fake = SimpleNamespace(
+        _pending_prepass_events=(start, Event(0.0)),
+        _window_prepass_seconds=0.0,
+    )
+    assert Trainer._finalize_prepass_timing(fake, True, 5.0) == pytest.approx(4.8)
+    assert fake._window_prepass_seconds == pytest.approx(0.2)
+    assert start.calls == 1
+    assert Trainer._finalize_prepass_timing(fake, True, 5.0) == 5.0
+
+    class IncompleteEvent:
+        def elapsed_time(self, other):
+            raise AssertionError("event timing must not be read without perf")
+
+    fake = SimpleNamespace(
+        _pending_prepass_events=(IncompleteEvent(), IncompleteEvent()),
+        _window_prepass_seconds=0.0,
+    )
+    assert Trainer._finalize_prepass_timing(fake, False, 3.0) == 3.0
+
+
+def test_train_core_defers_prepass_timing_until_sync(monkeypatch):
+    class FakeEvent:
+        def __init__(self, enable_timing=False):
+            pass
+
+        def record(self):
+            pass
+
+        def elapsed_time(self, other):
+            return 100.0
+
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
+    trainer = SimpleNamespace()
+    trainer.model = SimpleNamespace(train=lambda: None)
+    trainer.prof = SimpleNamespace(iterate_train_actor=lambda iterator: iterator)
+    trainer.data_fetcher = iter([{"batch": 0}, {"batch": 1}])
+    trainer._iter_batches_from_queue = lambda num_batches: iter(
+        [{"batch": 0}, {"batch": 1}]
+    )
+    trainer._enable_perf_metrics = True
+    trainer._work_lifecycle_enabled = False
+    trainer._committed_work_by_step = {}
+    trainer.global_step = 0
+
+    def prepare(batches, step, num_batches):
+        trainer._prepass_events = (FakeEvent(), FakeEvent())
+        return list(batches)
+
+    trainer._prepare_train_window = prepare
+    trainer._train_step = lambda **kwargs: {
+        "_fwd_events": (FakeEvent(), FakeEvent()),
+        "_bwd_events": (FakeEvent(), FakeEvent()),
+    }
+    trainer._maybe_dump = lambda *args, **kwargs: None
+    trainer.optimizer = SimpleNamespace(step=lambda: torch.tensor(0.0))
+    trainer._after_optimizer_step = lambda *args, **kwargs: None
+    trainer._aggregate_metrics = lambda *args, **kwargs: {}
+    trainer._finalize_prepass_timing = (
+        lambda perf, data_time: Trainer._finalize_prepass_timing(
+            trainer, perf, data_time
+        )
+    )
+
+    Trainer._train_core_from_queue(trainer, step=0, num_batches=2)
+    assert trainer._window_prepass_seconds == pytest.approx(0.1)
+    assert trainer._pending_prepass_events is None
+
+
+def test_dspine_loss_components_pool_like_the_objective(monkeypatch):
+    trainer = _mount_trainer(monkeypatch, _trainer_args())
+    steps = [
+        {
+            "dspine/loss": (torch.tensor(4.0), torch.tensor(2.0)),
+            "dspine/backbone_ce": (torch.tensor(6.0), torch.tensor(4.0)),
+        },
+        {
+            "dspine/loss": (torch.tensor(8.0), torch.tensor(2.0)),
+            "dspine/backbone_ce": (torch.tensor(6.0), torch.tensor(4.0)),
+        },
+    ]
+    reduced = trainer._reduce_loss_components(steps, "train/")
+    assert reduced["train/dspine/loss"] == pytest.approx(3.0)
+    assert reduced["train/dspine/backbone_ce"] == pytest.approx(1.5)
+
+
+def test_dspine_metrics_use_the_optimized_objective(monkeypatch):
+    trainer = _mount_trainer(monkeypatch, _trainer_args())
+    monkeypatch.setattr(
+        DFlashTrainer,
+        "_aggregate_metrics",
+        lambda self, all_step_metrics, step, *, grad_norm=None: {
+            "train/dspine/loss": 2.5,
+            "perf/forward_time": 1.0,
+        },
+    )
+    monkeypatch.setattr(
+        DFlashTrainer,
+        "_aggregate_eval_metrics",
+        lambda self, all_step_metrics: {"eval/dspine/loss": 1.5},
+    )
+    trainer._window_prepass_seconds = 0.25
+    metrics = trainer._aggregate_metrics([], 0, grad_norm=None)
+    assert metrics["train/avg_loss"] == 2.5
+    assert metrics["perf/forward_time"] == pytest.approx(1.25)
+    assert metrics["perf/prepass_time"] == pytest.approx(0.25)
+    assert trainer._aggregate_eval_metrics([])["eval/avg_loss"] == 1.5
 
 
 @pytest.mark.parametrize(
@@ -342,6 +496,7 @@ def test_checkpoint_topology_pins_dspine_objective():
     assert objective["loss_decay_gamma"] == 7.0
     assert current["draft_model_semantics"]["is_causal"] is True
     assert current["draft_model_semantics"]["dspine_config"]["transfer_rank"] == 8
+    assert current["draft_attention_policy"]["draft_block_attention"] == "causal"
 
     metadata = {"world_size": 2, "training_topology": json.loads(json.dumps(current))}
     _validate_exact_resume_topology(args, metadata)
