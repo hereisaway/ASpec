@@ -142,13 +142,18 @@ configuration contract, causal mask construction, bounded forward KL and gradien
 against independent equations, explicit-mask and packed fail-closed paths,
 anchor/loss-mask exclusion, empty supervision and next-token label/teacher
 alignment. Native export, strict reload and the proposal consumer have focused CPU
-coverage, including causal visibility and anchor-feature isolation. GPU attention
-execution, convergence and serving throughput are not certified by those checks.
-Bounded SGLang decode was run on 16 held-out prompts (32 new tokens, greedy, two
-repeats): the 8-step checkpoint produced greedy-equal, repeat-stable output. The published `JetSpec/jetspec-qwen3-8b` checkpoint measured 2.723
-tokens/verification and 1.823x fixed-order median speedup in the same bounded setup; exporting
-that checkpoint through ASpec reproduced the same numbers, confirming tensor/layout
-compatibility. The 8-step checkpoint measured 1.032
+coverage, including causal visibility and anchor-feature isolation. The
+retained-teacher and tiled-KL paths add CPU retention/recompute parity checks and
+a GPU parity suite (`ASPEC_RUN_GPU_INTEGRATION=1`) covering partial vocabulary
+tiles, large logits, empty supervision, autocast, fail-closed inputs and, on
+two-GPU hosts, a non-current device launch context. GPU
+attention execution, convergence and serving throughput are not certified by
+those checks. Bounded SGLang decode was run on 16 held-out prompts (32 new tokens,
+greedy, two repeats): the 8-step checkpoint produced greedy-equal, repeat-stable
+output. The published `JetSpec/jetspec-qwen3-8b` checkpoint measured 2.723
+tokens/verification and 1.823x fixed-order median speedup in the same bounded setup;
+exporting that checkpoint through ASpec reproduced the same numbers, confirming
+tensor/layout compatibility. The 8-step checkpoint measured 1.032
 tokens/verification and 0.795x, so this is not a convergence or quality claim. See
 [bounded decode compatibility](../benchmarks/jetspec-decode.md).
 
@@ -223,6 +228,68 @@ The training wrapper always supplies explicit visibility. A direct
 `direct_cp_metadata`; per-layer lists must cover every Draft layer without `None`
 entries. Otherwise it fails closed instead of silently running bidirectional SDPA. The CPU dense-mask path also rejects packed `ctx_doc_ids`,
 because the dense helper cannot preserve document isolation.
+
+## Loss kernel and memory bounds
+
+The objective is unchanged; two execution choices keep the loss-side memory and
+elementwise work bounded:
+
+- **Teacher-logit retention.** When `active_rows * vocab * element_bytes` fits
+  the 4 GiB `TEACHER_LOGITS_BUDGET_BYTES` budget (1920 x 151936 at BF16 is about
+  0.58 GB, or 0.54 GiB), forward stores the BF16 teacher logits and backward skips the frozen
+  teacher projection. Longer selections recompute it, and so does any forward
+  that no backward can consume, such as held-out evaluation under `no_grad`.
+  `should_retain_teacher_logits` records the decision. The budget is a memory
+  and speed knob: `jetspec_teacher_logits_budget_bytes` lowers it and `0`
+  disables retention, and it stays outside the exact-recovery topology because
+  it does not change the objective.
+- **Tiled forward-KL epilogue.** When the Draft/teacher logits are CUDA BF16 and
+  Triton is available, a Triton kernel streams each vocabulary tile once for
+  per-row statistics, merges them, and writes `(q - p) * T * grad` in backward;
+  it does not materialize FP32 `log_p`/`log_q` chunks. CPU, non-BF16, unavailable
+  Triton and whole-model compile keep the PyTorch `log_softmax`/`kl_div` path as
+  the numerical reference and fallback.
+
+Measured loss-only on one NVIDIA L20 (46 GB, sm_89; CUDA 12.1, torch
+2.8.0.post2+cu121, Triton 3.4.0, Python 3.10.18) with Qwen3-8B Draft shapes (5
+layers, H=4096, FFN=12288, GQA 32/8, V=151936, block 16, 128 anchors, ctx 4096,
+B=1, 1920 active rows, `kl_chunk_rows=256`, `T=1.0`), forward+backward over
+shared inputs and seeds with 5 warmup and 20 measured iterations
+(`python tools/performance/bench_jetspec_loss.py --out jetspec_loss_bench.json`):
+
+| Cell | Median | vs reference | Peak extra |
+| --- | ---: | ---: | ---: |
+| Reference chunked KL | 121.56 ms | 1.00x | 1.36 GB |
+| Retained teacher logits | 102.00 ms | -16.1% | 1.87 GB |
+| Tiled KL (recompute) | 52.58 ms | -56.7% | 0.82 GB |
+| Tiled KL + retained | 33.35 ms | -72.6% | 1.32 GB |
+| Elementwise-only diagnostic | 75.38 ms | -38.0% | 1.21 GB |
+
+Peak extra counts what a cell allocates beyond the Draft logits and teacher
+features the training step already holds. Loss and gradient parity: the absolute
+loss difference is `3.9e-3` on a loss of `23686.4` (relative about `1.6e-7`), and
+the gradient-norm difference is zero. The same run measured the five-layer Draft
+forward+backward at `719.81 ms` and the Draft-logit GEMM at `50.61 ms`, so the KL
+cell is about `13.6%` of that loss-side total and the fused+retained path saves
+about `9.9%` of it. The Draft cell disables dynamo and uses eager flex attention
+in the benchmark, so that share is the KL fraction measured with eager Draft
+attention rather than a bound: compiling the Draft would shorten the denominator
+and raise the KL share. The KL cells are unaffected. The benchmark fails instead of
+reporting a speedup when a cell's loss or gradient fingerprint moves away from
+the reference cell.
+
+These are synthetic loss-side measurements. They exclude Target inference,
+transport, orchestration, optimizer state, convergence, acceptance length and
+serving throughput. The tiled path requires CUDA BF16 and Triton; CPU, other
+dtypes, unavailable Triton and whole-model compile keep the PyTorch reference as
+the numerical fallback, and the tiled path is first-order only.
+
+`JetSpecModel.last_kl_path` records `reference`/`tiled` and
+`+retained`/`+recompute` for the most recent loss call. The retained and tiled
+paths are covered by `tests/cpu/test_jetspec.py` and
+`tests/test_jetspec_kl_kernel_gpu.py`; see the
+[loss benchmark](../../tools/performance/bench_jetspec_loss.py) for the
+loss-only attribution script.
 
 ## Minimal numerical use
 

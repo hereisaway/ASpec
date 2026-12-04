@@ -256,6 +256,10 @@ class TrainingConfig:
     # Full-vocabulary KL intermediates are processed in bounded token chunks.
     jetspec_distillation_temperature: float = 1.0
     jetspec_kl_chunk_rows: int = 256
+    # Bounds the retained BF16 teacher logits; 0 disables retention and None
+    # keeps the model default. This is a memory/speed knob, not objective state,
+    # so it stays out of the exact-recovery topology.
+    jetspec_teacher_logits_budget_bytes: Optional[int] = None
     # Main JetSpec results use uniform per-position weights (gamma = 0).
     jetspec_loss_decay_gamma: float = 0.0
     # Pack multiple complete documents into one fixed row. The controller owns

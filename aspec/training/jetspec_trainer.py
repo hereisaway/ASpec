@@ -7,7 +7,7 @@ import math
 from argparse import Namespace
 
 from aspec.models.draft.jetspec import JetSpecConfig, JetSpecDraftModel
-from aspec.models.jetspec import JetSpecModel
+from aspec.models.jetspec import TEACHER_LOGITS_BUDGET_BYTES, JetSpecModel
 from aspec.training.dflash_trainer import DFlashTrainer
 
 _MIN_TEMPERATURE = 1e-6
@@ -25,6 +25,19 @@ class JetSpecTrainer(DFlashTrainer):
             getattr(args, "jetspec_distillation_temperature", 1.0)
         )
         self.kl_chunk_rows = getattr(args, "jetspec_kl_chunk_rows", 256)
+        budget = getattr(args, "jetspec_teacher_logits_budget_bytes", None)
+        if budget is None:
+            budget = TEACHER_LOGITS_BUDGET_BYTES
+        elif (
+            isinstance(budget, bool)
+            or not isinstance(budget, int)
+            or budget < 0
+        ):
+            raise ValueError(
+                "jetspec_teacher_logits_budget_bytes must be a non-negative "
+                "integer or null for the model default"
+            )
+        self.teacher_logits_budget_bytes = budget
         self.loss_decay_gamma = float(
             getattr(args, "jetspec_loss_decay_gamma", 0.0)
         )
@@ -80,6 +93,7 @@ class JetSpecTrainer(DFlashTrainer):
             l1_loss_alpha=self.l1_loss_alpha,
             distillation_temperature=self.distillation_temperature,
             kl_chunk_rows=self.kl_chunk_rows,
+            teacher_logits_budget_bytes=self.teacher_logits_budget_bytes,
             deterministic_anchor_sampling=getattr(
                 self.args, "deterministic_anchor_sampling", False
             ),

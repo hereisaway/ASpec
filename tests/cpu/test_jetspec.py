@@ -16,7 +16,12 @@ from torch.nn import functional as F
 
 from aspec.models.dflash import _create_dflash_mask_mod
 from aspec.models.draft.jetspec import JetSpecConfig, JetSpecDraftModel
-from aspec.models.jetspec import JetSpecModel
+from aspec.models.jetspec import (
+    TEACHER_LOGITS_BUDGET_BYTES,
+    JetSpecModel,
+    _ChunkedForwardKL,
+    should_retain_teacher_logits,
+)
 from aspec.models.ops.direct_cp import DirectCPMetadata
 
 
@@ -32,7 +37,9 @@ def make_config(**overrides):
     return JetSpecConfig(**values)
 
 
-def make_model(*, temperature=1.0, loss_decay_gamma=0.0, kl_chunk_rows=256, seed=17, **config_overrides):
+def make_model(*, temperature=1.0, loss_decay_gamma=0.0, kl_chunk_rows=256, seed=17,
+               teacher_logits_budget_bytes=TEACHER_LOGITS_BUDGET_BYTES,
+               **config_overrides):
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(seed)
         draft = JetSpecDraftModel(make_config(**config_overrides))
@@ -42,6 +49,7 @@ def make_model(*, temperature=1.0, loss_decay_gamma=0.0, kl_chunk_rows=256, seed
         attention_backend="sdpa", ce_loss_alpha=0.0, l1_loss_alpha=0.0,
         loss_decay_gamma=loss_decay_gamma,
         distillation_temperature=temperature, kl_chunk_rows=kl_chunk_rows,
+        teacher_logits_budget_bytes=teacher_logits_budget_bytes,
     )
 
 
@@ -234,25 +242,156 @@ def test_chunked_kl_matches_dense_objective_and_gradients():
     _assert_parameter_gradients(chunked, dense)
 
 
+def test_teacher_logits_retention_boundaries():
+    assert not should_retain_teacher_logits(0, 32, torch.float32)
+    assert should_retain_teacher_logits(1, 32, torch.float32, budget_bytes=128)
+    assert not should_retain_teacher_logits(2, 32, torch.float32, budget_bytes=128)
+    assert should_retain_teacher_logits(1, 32, torch.bfloat16, budget_bytes=64)
+    assert not should_retain_teacher_logits(1, 32, torch.bfloat16, budget_bytes=63)
+    assert not should_retain_teacher_logits(1, 32, torch.float32, budget_bytes=0)
+    assert TEACHER_LOGITS_BUDGET_BYTES == 4 * 1024**3
+    with pytest.raises(ValueError):
+        should_retain_teacher_logits(True, 32, torch.float32)
+    with pytest.raises(ValueError):
+        should_retain_teacher_logits(-1, 32, torch.float32)
+    with pytest.raises(ValueError):
+        should_retain_teacher_logits(1, 0, torch.float32)
+    with pytest.raises(ValueError):
+        should_retain_teacher_logits(1, 32, torch.int64)
+
+
+def test_retained_teacher_logits_match_recompute(monkeypatch):
+    retained = make_model(temperature=1.5)
+    recomputed = copy.deepcopy(retained)
+    inputs, reference_inputs = make_inputs(batch=2), make_inputs(batch=2)
+
+    monkeypatch.setattr(
+        "aspec.models.jetspec.should_retain_teacher_logits", lambda *a, **k: True
+    )
+    result, _ = run_and_capture(retained, inputs)
+    monkeypatch.setattr(
+        "aspec.models.jetspec.should_retain_teacher_logits", lambda *a, **k: False
+    )
+    expected, _ = run_and_capture(recomputed, reference_inputs)
+
+    assert retained.last_kl_path == "reference+retained"
+    assert recomputed.last_kl_path == "reference+recompute"
+    torch.testing.assert_close(result[0], expected[0], rtol=2e-5, atol=2e-6)
+    result[0].backward()
+    expected[0].backward()
+    _assert_parameter_gradients(retained, recomputed)
+
+
+def test_cpu_selects_the_reference_kl_path():
+    model = make_model()
+    result, _ = run_and_capture(model, make_inputs())
+    assert model.last_kl_path == "reference+retained"
+    assert torch.isfinite(result[0])
+
+
+def test_no_grad_forward_recomputes_teacher_logits():
+    model = make_model()
+    with torch.no_grad():
+        result, _ = run_and_capture(model, make_inputs())
+    assert model.last_kl_path == "reference+recompute"
+    assert torch.isfinite(result[0])
+
+
+def test_teacher_logits_budget_bounds_retention():
+    disabled = make_model(teacher_logits_budget_bytes=0)
+    assert disabled.last_kl_path is None
+    result, _ = run_and_capture(disabled, make_inputs())
+    assert disabled.last_kl_path == "reference+recompute"
+    assert torch.isfinite(result[0])
+
+    tiny = make_model(teacher_logits_budget_bytes=1)
+    run_and_capture(tiny, make_inputs())
+    assert tiny.last_kl_path == "reference+recompute"
+
+
+def test_teacher_logits_budget_rejects_invalid_values():
+    with pytest.raises(ValueError):
+        make_model(teacher_logits_budget_bytes=-1)
+    with pytest.raises(ValueError):
+        make_model(teacher_logits_budget_bytes=True)
+
+
 def test_target_projection_uses_bounded_token_chunks(monkeypatch):
     model = make_model(kl_chunk_rows=3)
     inputs = make_inputs(batch=2)
     rows_per_projection = []
     original_linear = F.linear
+    original_mm = torch.mm
+
+    def record(rows):
+        if not torch.is_grad_enabled():
+            rows_per_projection.append(rows)
 
     def recording_linear(input, weight, bias=None):
-        if not torch.is_grad_enabled():
-            rows_per_projection.append(input.shape[0])
+        record(input.shape[0])
         return original_linear(input, weight, bias)
 
+    def recording_mm(input, mat2, *, out=None):
+        record(input.shape[0])
+        return original_mm(input, mat2, out=out)
+
     monkeypatch.setattr(F, "linear", recording_linear)
+    monkeypatch.setattr(torch, "mm", recording_mm)
     result, _ = run_and_capture(model, inputs)
     result[0].backward()
     assert rows_per_projection
     assert max(rows_per_projection) <= 3
 
 
-def test_chunked_backward_preserves_forward_autocast_state():
+def test_retained_projection_keeps_fp64_under_autocast():
+    # FP64 is exempt from autocast, so the projection must not be narrowed to
+    # the buffer dtype: [10000, 10000] @ [[1.001, -1], [0, 0]] is [10, 0] in
+    # FP64 but would collapse to [0, 0] if cast to BF16.
+    hidden = torch.tensor([[10000.0, 10000.0]], dtype=torch.float64)
+    weight = torch.tensor([[1.001, -1.0], [0.0, 0.0]], dtype=torch.float64)
+    draft = torch.zeros(1, 2, dtype=torch.float64)
+    active = torch.tensor([0])
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        loss = _ChunkedForwardKL.apply(
+            draft, hidden, weight, 1.0, 4, active, True, False
+        )
+    teacher = torch.tensor([[10.0, 0.0]], dtype=torch.float64)
+    log_p = F.log_softmax(teacher.float(), dim=-1)
+    log_q = F.log_softmax(draft.float(), dim=-1)
+    expected = F.kl_div(log_q, log_p, reduction="none", log_target=True).sum(-1)
+    assert loss.item() > 0.1
+    torch.testing.assert_close(loss, expected, rtol=1e-5, atol=1e-7)
+
+
+def test_retained_projection_keeps_fp64_gradients_under_autocast():
+    # These teacher logits differ in FP64 but both round to 99840 in BF16, so a
+    # narrowed retained buffer would give backward an identical distribution.
+    hidden = torch.tensor([[100001.0, 100000.0]], dtype=torch.float64)
+    weight = torch.eye(2, dtype=torch.float64)
+    active = torch.tensor([0])
+
+    def run(retain):
+        draft = torch.zeros(1, 2, dtype=torch.float64, requires_grad=True)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            loss = _ChunkedForwardKL.apply(
+                draft, hidden, weight, 1.0, 4, active, retain, False
+            )
+            loss.sum().backward()
+        return loss.detach(), draft.grad.detach()
+
+    retained_loss, retained_grad = run(True)
+    recomputed_loss, recomputed_grad = run(False)
+    torch.testing.assert_close(retained_loss, recomputed_loss, rtol=1e-6, atol=1e-9)
+    torch.testing.assert_close(retained_grad, recomputed_grad, rtol=1e-6, atol=1e-9)
+    assert retained_loss.item() > 1e-4
+    assert retained_grad.abs().sum().item() > 1e-4
+
+
+def test_chunked_backward_preserves_forward_autocast_state(monkeypatch):
+    # Force the recompute path so backward actually re-enters autocast.
+    monkeypatch.setattr(
+        "aspec.models.jetspec.should_retain_teacher_logits", lambda *a, **k: False
+    )
     outside = make_model(temperature=1.5)
     inside = make_model(temperature=1.5)
     inputs, inside_inputs = make_inputs(batch=2), make_inputs(batch=2)
@@ -268,7 +407,10 @@ def test_chunked_backward_preserves_forward_autocast_state():
     _assert_parameter_gradients(outside, inside)
 
 
-def test_chunked_backward_restores_autocast_dtype_for_bf16_teacher():
+def test_chunked_backward_restores_autocast_dtype_for_bf16_teacher(monkeypatch):
+    monkeypatch.setattr(
+        "aspec.models.jetspec.should_retain_teacher_logits", lambda *a, **k: False
+    )
     model = make_model()
     inputs = make_inputs()
     inputs["hidden_states_list"] = inputs["hidden_states_list"].to(torch.bfloat16)

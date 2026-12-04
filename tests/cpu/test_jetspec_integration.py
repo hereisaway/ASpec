@@ -13,7 +13,7 @@ from aspec.config.draft_algorithm import draft_model_semantics, resolve_draft_al
 from aspec.config.train_config import load_config
 from aspec.models.draft.auto import AutoDraftModelConfig, AutoEagle3DraftModel
 from aspec.models.draft.jetspec import JetSpecConfig, JetSpecDraftModel
-from aspec.models.jetspec import JetSpecModel
+from aspec.models.jetspec import TEACHER_LOGITS_BUDGET_BYTES, JetSpecModel
 from aspec.planning import (
     PlanCompileError,
     _load_draft_descriptor,
@@ -220,6 +220,7 @@ def test_trainer_constructor_propagates_jetspec_objective(
     args.jetspec_distillation_temperature = 0.5
     args.jetspec_kl_chunk_rows = 32
     args.jetspec_loss_decay_gamma = 0.25
+    args.jetspec_teacher_logits_budget_bytes = 0
     trainer = JetSpecTrainer(args)
 
     assert trainer.loss_decay_gamma == 0.25
@@ -228,6 +229,7 @@ def test_trainer_constructor_propagates_jetspec_objective(
     assert isinstance(wrapper, JetSpecModel)
     assert wrapper.distillation_temperature == 0.5
     assert wrapper.kl_chunk_rows == 32
+    assert wrapper.teacher_logits_budget_bytes == 0
     assert wrapper.loss_decay_gamma == 0.25
     assert wrapper.prediction_start == 1
     assert trainer._anchor_slot_offset == 1
@@ -236,6 +238,15 @@ def test_trainer_constructor_propagates_jetspec_objective(
     assert objective["distillation_temperature"] == wrapper.distillation_temperature
     assert objective["kl_chunk_rows"] == wrapper.kl_chunk_rows
     assert objective["loss_decay_gamma"] == wrapper.loss_decay_gamma
+    assert "teacher_logits_budget_bytes" not in objective
+
+    args.jetspec_teacher_logits_budget_bytes = -1
+    with pytest.raises(ValueError, match="teacher_logits_budget_bytes"):
+        JetSpecTrainer(args)
+    args.jetspec_teacher_logits_budget_bytes = None
+    default_trainer = JetSpecTrainer(args)
+    assert default_trainer.teacher_logits_budget_bytes == TEACHER_LOGITS_BUDGET_BYTES
+    args.jetspec_teacher_logits_budget_bytes = 0
 
     trainer.block_size = 4
     with pytest.raises(ValueError, match="block_size"):

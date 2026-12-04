@@ -137,9 +137,12 @@ frozen Target features. `JetSpecConfig` forces that causal contract and rejects
 incompatible structures. The ASpec training CLI selects the algorithm through a
 shipped Qwen3-8B Draft config and a JetSpec trainer that reuses the DFlash
 optimizer/checkpoint path. FlexAttention, CP1, padded/non-packing execution and
-exact recovery are the initial scope. SGLang/native export, strict reload, a
-proposal consumer and bounded verifier-acceptance runs are supported; tree
-construction and long-run convergence evidence remain pending.
+exact recovery are the initial scope. The loss path retains BF16 teacher logits
+within a 4 GiB budget and uses a tiled Triton forward-KL epilogue on CUDA BF16;
+the PyTorch chunked objective remains the numerical reference and fallback.
+SGLang/native export, strict reload, a proposal consumer and bounded
+verifier-acceptance runs are supported; tree construction and long-run
+convergence evidence remain pending.
 
 ## Native MTP conditioning for DSpark/DFlash
 
