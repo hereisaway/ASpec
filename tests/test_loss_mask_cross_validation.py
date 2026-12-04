@@ -80,6 +80,7 @@ REFERENCE_MODELS: dict[str, str] = {
     "kimi-k25-vlm": "moonshotai/Kimi-K2.5",
     "deepseek-v3": "deepseek-ai/DeepSeek-V3",
     "ling-flash-2.0": "inclusionAI/Ling-lite",
+    "ling3": "inclusionAI/Ling-3.0-tiny",
     "deepseek-v32": "deepseek-ai/DeepSeek-V3",
     "minimax-m2": "MiniMaxAI/MiniMax-M2.5",
     # GLM grammar is a continuous family (4.5 -> 5.2); GLM-4.5 loads cleanly via

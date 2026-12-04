@@ -323,6 +323,7 @@ def _tokenize_single(args):
         return_formatted_text=True,
         last_turn_loss_only=last_turn_only,
         min_loss_tokens=_worker_state.get("min_loss_tokens", 0),
+        **({"tools": [tools]} if tools is not None else {}),
     )
     if not processed["input_ids"]:
         return None
@@ -350,14 +351,17 @@ def _format_single(args):
     """
     Worker function — format only, skip tokenization.
     """
-    messages, _, _, _, train_with_decode = args
+    messages, tools, _, _, train_with_decode = args
     messages = _normalize_conversation(messages)
 
     result = _auto_decision_metadata(_resolve_last_turn_loss_only(messages))
 
     parser = _worker_state["parser"]
     formatted = parser.format(
-        messages, add_generation_prompt=train_with_decode, expand_media_tokens=False
+        messages,
+        add_generation_prompt=train_with_decode,
+        expand_media_tokens=False,
+        **({"tools": tools} if tools is not None else {}),
     )
     if not formatted:
         return None

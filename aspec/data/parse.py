@@ -171,6 +171,36 @@ class GeneralParser(Parser):
         conversation = self.tokenizer.apply_chat_template(messages, tokenize=False, **kwargs)
         return conversation
 
+    def _expected_assistant_headers(
+        self, messages, add_generation_prompt: bool, fallback: bool
+    ) -> int:
+        return sum(1 for msg in messages if msg.get("role") == "assistant") + int(
+            add_generation_prompt
+        )
+
+    def _reject_ambiguous_assistant_headers(
+        self, text: str, messages, add_generation_prompt: bool, fallback: bool
+    ):
+        """Refuse text whose assistant headers cannot be told apart from message content.
+
+        The loss mask is derived by scanning the rendered text for the assistant
+        header, so a header literal carried by a tool schema, a user turn or a
+        tool response would open a phantom supervised span over text the model
+        must not be trained to produce.
+        """
+        header = self.chat_template.assistant_header
+        if not header:
+            return
+        expected = self._expected_assistant_headers(messages, add_generation_prompt, fallback)
+        found = text.count(header)
+        if found > expected:
+            raise ValueError(
+                f"Rendered conversation contains {found} occurrences of the assistant "
+                f"header {header!r} but only {expected} assistant turn(s) can produce "
+                "one; message or tool content repeats the header and the loss mask "
+                "would supervise it. Remove the literal from the row."
+            )
+
     def format(self, conversation: "Conversation", **kwargs) -> str:
         messages = []
 
@@ -206,10 +236,19 @@ class GeneralParser(Parser):
                     break
             messages.append(sentence)
 
+        fallback = False
         try:
-            return self._apply_chat_template(messages, **kwargs)
-        except (ValueError, TypeError):
-            warnings.warn("Tokenizer does not have a chat_template, using fallback rendering.")
+            text = self._apply_chat_template(messages, **kwargs)
+        except (ValueError, TypeError) as exc:
+            if kwargs.get("tools"):
+                raise ValueError(
+                    "Cannot render a tool-bearing conversation through the fallback "
+                    "chat-template path; the tool definitions would be dropped"
+                ) from exc
+            warnings.warn(
+                "Tokenizer does not have a chat_template "
+                f"({exc!r}), using fallback rendering."
+            )
             add_generation_prompt = kwargs.get("add_generation_prompt", False)
             parts = []
             bos_token = getattr(self.tokenizer, "bos_token", None)
@@ -231,7 +270,13 @@ class GeneralParser(Parser):
             if add_generation_prompt:
                 parts.append(assistant_header)
 
-            return "".join(parts)
+            text = "".join(parts)
+            fallback = True
+
+        self._reject_ambiguous_assistant_headers(
+            text, messages, kwargs.get("add_generation_prompt", False), fallback
+        )
+        return text
 
     def parse(
         self,
@@ -350,6 +395,15 @@ class HarmonyParser(Parser):
 class ThinkingParser(GeneralParser):
     def __init__(self, tokenizer: PreTrainedTokenizer, chat_template: ChatTemplate):
         super().__init__(tokenizer, chat_template)
+
+    def _expected_assistant_headers(
+        self, messages, add_generation_prompt: bool, fallback: bool
+    ) -> int:
+        # Native rendering drops the caller's flag and ends the history with a
+        # generation-prompt header that stands in for the final assistant turn.
+        # The fallback renders that turn's own header plus the caller's prompt.
+        count = sum(1 for msg in messages if msg.get("role") == "assistant")
+        return count + int(add_generation_prompt) if fallback else count
 
     def _apply_chat_template(self, messages, **kwargs) -> str:
         # ThinkingParser always generates prompt before appending last assistant content

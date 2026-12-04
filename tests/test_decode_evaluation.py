@@ -75,6 +75,20 @@ def test_decode_non_thinking_is_explicit_and_old_default_is_preserved(tmp_path):
     assert "enable_thinking" not in tokenizer.apply_chat_template.call_args.kwargs
 
 
+def test_decode_prefix_forwards_the_row_tools(tmp_path):
+    data = tmp_path / "data.jsonl"
+    tools = [{"type": "function", "function": {"name": "lookup_city", "parameters": {}}}]
+    row = {"messages": [{"role": "user", "content": "question"}], "tools": tools}
+    data.write_text(json.dumps(row) + "\n")
+    tokenizer = Mock()
+    tokenizer.apply_chat_template.return_value = [1, 2]
+    load_prompts(data, tokenizer, 1)
+    assert tokenizer.apply_chat_template.call_args.kwargs["tools"] == tools
+    data.write_text(json.dumps({"messages": [{"role": "user", "content": "question"}]}) + "\n")
+    load_prompts(data, tokenizer, 1)
+    assert "tools" not in tokenizer.apply_chat_template.call_args.kwargs
+
+
 def test_generated_decode_selection_is_independent_of_completion_order(tmp_path):
     data = tmp_path / "data.jsonl"
     rows = [{"prompt_input_ids": [i], "input_ids": [i, 99], "loss_mask": [0, 1]}

@@ -69,6 +69,11 @@ def load_prompts(path, tokenizer, limit, *, enable_thinking=None):
                 if not prefix or prefix[-1]["role"] != "user":
                     raise ValueError("decode prefix must end with a user turn")
                 options = {} if enable_thinking is None else {"enable_thinking": enable_thinking}
+                tools = row.get("tools")
+                if tools is not None:
+                    # Training renders the same row with its tool definitions, so a
+                    # prefix rendered without them is a different prompt.
+                    options["tools"] = tools
                 ids = tokenizer.apply_chat_template(prefix, tokenize=True, add_generation_prompt=True,
                                                      return_dict=False, **options)
             if not ids or not isinstance(ids, list) or not all(type(i) is int and i >= 0 for i in ids):
