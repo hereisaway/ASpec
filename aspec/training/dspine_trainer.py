@@ -16,6 +16,7 @@ import torch
 from aspec.models.draft.dspine import DSpineConfig, DSpineDraftModel
 from aspec.models.dspine import DSpineModel
 from aspec.models.ops.anchors import anchor_sampling_seed
+from aspec.training.data_fetcher import _take_p2p_receive_leases
 from aspec.training.dflash_trainer import DFlashTrainer
 
 
@@ -34,6 +35,7 @@ class DSpineTrainer(DFlashTrainer):
             or 0
         )
         self._window_alignment_ce = None
+        self._transfer_masters_synced = None
         if self.ce_loss_alpha != 1.0 or self.l1_loss_alpha != 0.0:
             raise ValueError(
                 "DSpine replaces the CE/L1 mix with its own objective; set "
@@ -41,6 +43,67 @@ class DSpineTrainer(DFlashTrainer):
             )
         if self.loss_objective != "decay":
             raise ValueError("DSpine supports the decay weighting objective only")
+
+    def _sync_transfer_masters(self) -> None:
+        """Mirror the lazily initialized readouts into the BF16 fp32 masters.
+
+        ``BF16Optimizer`` clones the trainable parameters when it is built and
+        copies the fp32 masters back into the model on every step. Because the
+        transfer space is initialized by the first forward, the first step
+        would otherwise overwrite the new readout directions.
+        """
+        draft = getattr(self, "draft_model", None)
+        optimizer = getattr(self, "optimizer", None)
+        params = getattr(optimizer, "model_params", None)
+        masters = getattr(optimizer, "fp32_params", None)
+        if draft is None or not params or not masters:
+            return
+        mapping = {id(parameter): master for parameter, master in zip(params, masters)}
+        with torch.no_grad():
+            for readout in draft.injection.readouts:
+                master = mapping.get(id(readout.weight))
+                if master is not None:
+                    master.copy_(readout.weight.detach().float())
+
+    def _forward(self, batch, *, anchor_seed=None):
+        if self._transfer_masters_synced is None:
+            # A resumed checkpoint already carries initialized readouts and
+            # optimizer masters; never copy model values over loaded state.
+            self._transfer_masters_synced = bool(self.draft_model.transfer_ready)
+        result = super()._forward(batch, anchor_seed=anchor_seed)
+        if not self._transfer_masters_synced and bool(self.draft_model.transfer_ready):
+            self._sync_transfer_masters()
+            self._transfer_masters_synced = True
+        return result
+
+    @staticmethod
+    def _clone_window_value(value):
+        if torch.is_tensor(value):
+            return value.clone()
+        if isinstance(value, dict):
+            return {
+                key: DSpineTrainer._clone_window_value(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [DSpineTrainer._clone_window_value(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(DSpineTrainer._clone_window_value(item) for item in value)
+        return value
+
+    def _materialize_train_window(self, batches):
+        """Copy leased microbatches and release their ring slots immediately."""
+        materialized = []
+        for batch in batches:
+            leases = _take_p2p_receive_leases(batch)
+            if leases:
+                try:
+                    batch = self._clone_window_value(batch)
+                finally:
+                    for lease in leases:
+                        lease.release()
+            materialized.append(batch)
+        return materialized
 
     def _build_draft_model(self, config):
         if config.block_size != self.block_size:
@@ -99,7 +162,7 @@ class DSpineTrainer(DFlashTrainer):
         )
 
     def _prepare_train_window(self, batches, step: int, num_batches: int):
-        batches = list(batches)
+        batches = self._materialize_train_window(batches)
         if len(batches) != num_batches:
             raise RuntimeError(
                 f"training step {step} prepared {len(batches)} microbatches; "
@@ -107,9 +170,14 @@ class DSpineTrainer(DFlashTrainer):
             )
         self._dspine_step = int(step)
         self._window_alignment_ce = None
+        self._prepass_events = None
         if self._alignment_weight() <= 0:
             return batches
 
+        use_cuda = torch.cuda.is_available()
+        prepass_start = torch.cuda.Event(enable_timing=True) if use_cuda else None
+        if prepass_start is not None:
+            prepass_start.record()
         cpu_rng = torch.get_rng_state()
         cuda_rng = (
             torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
@@ -142,7 +210,21 @@ class DSpineTrainer(DFlashTrainer):
             denominator_sum > 0, torch.ones_like(denominator_sum)
         )
         self._window_alignment_ce = (ce_sum / safe_denominator).detach()
+        if prepass_start is not None:
+            prepass_end = torch.cuda.Event(enable_timing=True)
+            prepass_end.record()
+            self._prepass_events = (prepass_start, prepass_end)
         return batches
+
+    def _aggregate_metrics(self, all_step_metrics, step, *, grad_norm=None):
+        metrics = super()._aggregate_metrics(
+            all_step_metrics, step, grad_norm=grad_norm
+        )
+        prepass_seconds = float(getattr(self, "_window_prepass_seconds", 0.0) or 0.0)
+        if prepass_seconds > 0 and "perf/forward_time" in metrics:
+            metrics["perf/forward_time"] += prepass_seconds
+            metrics["perf/prepass_time"] = prepass_seconds
+        return metrics
 
     def _train_step(self, batch, accumulation_steps, step, batch_idx, num_batches):
         self._dspine_step = int(step)

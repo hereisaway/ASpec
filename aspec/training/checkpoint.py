@@ -154,6 +154,11 @@ def _logical_training_topology(args: Any, world_size: int) -> dict[str, Any]:
             options = dict(getattr(config, "dspine_config", {}) or {})
             topology["training_objective"]["dspine"] = options
             topology["training_objective"]["alignment_ce"] = "window_backbone_ce"
+            topology["training_objective"]["dspine_total_steps"] = int(
+                getattr(args, "lr_total_steps", None)
+                or getattr(args, "num_train_steps", None)
+                or 0
+            )
     if "training_objective" in topology:
         fields = ("max_seq_length", "micro_batch_size", "draft_accumulation_steps",
                   "max_grad_norm", "seed")
@@ -326,8 +331,8 @@ def _validate_exact_resume_topology(args: Any, metadata: dict[str, Any], *, chec
         semantics = saved_topology.get("draft_model_semantics") or {}
         missing = [
             key for key in (
-                "dspine", "block_size", "loss", "loss_decay_gamma",
-                "ce_loss_alpha", "l1_loss_alpha",
+                "dspine", "dspine_total_steps", "block_size", "loss",
+                "loss_decay_gamma", "ce_loss_alpha", "l1_loss_alpha",
             )
             if key not in objective
         ]

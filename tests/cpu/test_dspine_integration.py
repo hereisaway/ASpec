@@ -136,6 +136,20 @@ def test_plan_compiles_with_dspine_objective(tmp_path):
     assert runtime["dflash_l1_loss_alpha"] == 0.0
 
 
+def test_plan_rejects_dspine_hidden_width_mismatch(tmp_path):
+    raw = json.loads(_DRAFT_JSON.read_text())
+    raw["target_hidden_size"] = 2048
+    config_path = tmp_path / "dspine_bad_hidden.json"
+    config_path.write_text(json.dumps(raw))
+    args = [
+        f"model.target_model_path={_fake_qwen_target(tmp_path)}",
+        f"model.draft_model_config={config_path}",
+    ]
+    with pytest.raises(PlanCompileError, match="hidden_size"):
+        config = load_config(config_path=str(_EXAMPLE), cli_args=args)
+        compile_execution_plan(config, config_path=str(_EXAMPLE), cli_args=args)
+
+
 @pytest.mark.parametrize("override, error", _ILLEGAL_OVERRIDES)
 def test_plan_rejects_unsupported_dspine_combinations(tmp_path, override, error):
     target = f"model.target_model_path={_fake_qwen_target(tmp_path)}"
@@ -252,16 +266,56 @@ def test_alignment_prepass_is_skipped_without_alignment_weight(monkeypatch):
     assert trainer._window_alignment_ce is None
 
 
+def test_transfer_space_syncs_optimizer_masters(monkeypatch):
+    trainer = _mount_trainer(monkeypatch, _trainer_args())
+    weight = torch.nn.Parameter(torch.ones(2, 2))
+    readout = SimpleNamespace(weight=weight)
+    master = torch.zeros(2, 2)
+    trainer.draft_model = SimpleNamespace(
+        transfer_ready=torch.ones(1, dtype=torch.bool),
+        injection=SimpleNamespace(readouts=[readout]),
+    )
+    trainer.optimizer = SimpleNamespace(
+        model_params=[weight], fp32_params=[master]
+    )
+    trainer._sync_transfer_masters()
+    torch.testing.assert_close(master, torch.ones(2, 2))
+
+
+def test_prepare_window_copies_leased_batches_and_releases(monkeypatch):
+    trainer = _mount_trainer(monkeypatch, _trainer_args())
+    trainer.draft_model = SimpleNamespace(
+        config=SimpleNamespace(dspine_config={"alignment_weight": 0.0})
+    )
+
+    class Lease:
+        def __init__(self):
+            self.released = False
+
+        def release(self):
+            self.released = True
+
+    lease = Lease()
+    tensor = torch.arange(4)
+    batch = {"tensor": tensor, "_mooncake_p2p_receive_lease": lease}
+    prepared = trainer._prepare_train_window(iter([batch]), step=0, num_batches=1)
+    assert lease.released is True
+    assert "_mooncake_p2p_receive_lease" not in batch
+    assert "_mooncake_p2p_receive_lease" not in prepared[0]
+    assert prepared[0]["tensor"].data_ptr() != tensor.data_ptr()
+    torch.testing.assert_close(prepared[0]["tensor"], tensor)
+
+
 @pytest.mark.parametrize(
     "missing",
-    ["empty", "dspine", "loss", "is_causal", "dspine_config"],
+    ["empty", "dspine", "dspine_total_steps", "loss", "is_causal", "dspine_config"],
 )
 def test_exact_resume_rejects_incomplete_dspine_topology(missing):
     args = _trainer_args()
     topology = json.loads(json.dumps(_logical_training_topology(args, 2)))
     if missing == "empty":
         topology = {}
-    elif missing in {"dspine", "loss"}:
+    elif missing in {"dspine", "dspine_total_steps", "loss"}:
         del topology["training_objective"][missing]
     else:
         del topology["draft_model_semantics"][missing]
@@ -283,6 +337,7 @@ def test_checkpoint_topology_pins_dspine_objective():
     objective = current["training_objective"]
     assert objective["loss"] == "dspine_backbone_refinement_alignment"
     assert objective["dspine"]["alignment_weight"] == 0.5
+    assert objective["dspine_total_steps"] == 100
     assert objective["block_size"] == 5
     assert objective["loss_decay_gamma"] == 7.0
     assert current["draft_model_semantics"]["is_causal"] is True
@@ -292,5 +347,9 @@ def test_checkpoint_topology_pins_dspine_objective():
     _validate_exact_resume_topology(args, metadata)
     changed = json.loads(json.dumps(metadata))
     changed["training_topology"]["training_objective"]["dspine"]["transfer_rank"] = 4
+    with pytest.raises(RuntimeError):
+        _validate_exact_resume_topology(args, changed)
+    changed = json.loads(json.dumps(metadata))
+    changed["training_topology"]["training_objective"]["dspine_total_steps"] = 50
     with pytest.raises(RuntimeError):
         _validate_exact_resume_topology(args, changed)

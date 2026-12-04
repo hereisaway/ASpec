@@ -684,6 +684,16 @@ class Trainer(abc.ABC):
         batches = self._prepare_train_window(
             self._iter_batches_from_queue(num_batches), step, num_batches
         )
+        prepass_events = getattr(self, "_prepass_events", None)
+        self._prepass_events = None
+        prepass_seconds = 0.0
+        if prepass_events is not None:
+            prepass_seconds = (
+                prepass_events[0].elapsed_time(prepass_events[1]) / 1000.0
+            )
+        self._window_prepass_seconds = prepass_seconds
+        if perf and prepass_events is not None:
+            compute_events.append(prepass_events)
         batches = self.prof.iterate_train_actor(batches)
         for batch_idx, batch in enumerate(batches):
             is_last = batch_idx == num_batches - 1
@@ -696,7 +706,12 @@ class Trainer(abc.ABC):
                 step_execution_ids.extend(item["execution_id"] for item in work_items)
 
             if perf:
-                data_time += time.time() - t_data_start
+                elapsed = time.time() - t_data_start
+                if batch_idx == 0:
+                    # Preparation (including any DSpine alignment prepass) is
+                    # measured separately; keep queue-fetch time here.
+                    elapsed = max(0.0, elapsed - prepass_seconds)
+                data_time += elapsed
                 evt_start = torch.cuda.Event(enable_timing=True)
                 evt_end = torch.cuda.Event(enable_timing=True)
                 evt_start.record()

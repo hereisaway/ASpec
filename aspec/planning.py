@@ -536,6 +536,11 @@ def _load_draft_descriptor(config: DictConfig) -> dict[str, Any]:
             raise PlanCompileError(
                 "DSpine block_size must match training.dflash_block_size"
             )
+        if raw["hidden_size"] != raw.get("target_hidden_size"):
+            raise PlanCompileError(
+                "DSpine requires hidden_size == target_hidden_size so the "
+                "Target output head can initialize the transfer space"
+            )
         if raw.get("cudnn_gqa_mode", "auto") != "auto":
             raise PlanCompileError(
                 "DSpine requires cudnn_gqa_mode=auto; the FlexAttention mask "
