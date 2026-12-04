@@ -22,11 +22,12 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from aspec.config.draft_structure import resolve_draft_structure
 from aspec.config.train_config import load_config
 from aspec.models.draft import AutoDraftModelConfig, AutoEagle3DraftModel
 from aspec.models.draft.mtp import NativeMTPConfig, NativeMTPDraftModel
 from aspec.models.mtp import MTPModel, mtp_step_weights
-from aspec.planning import PlanCompileError, compile_execution_plan
+from aspec.planning import compile_execution_plan
 
 ROOT = Path(__file__).parents[2]
 
@@ -187,7 +188,23 @@ def test_qwen36_moe_config_builds_the_fused_expert_predictor():
     assert state["midlayer.mlp.gate.weight"].shape == (256, 2048)
 
 
-def test_native_moe_plan_fails_closed_until_its_structure_is_described(tmp_path, monkeypatch):
+def test_native_moe_structure_describes_routed_and_shared_experts():
+    raw = json.loads((ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json").read_text())
+    structure = resolve_draft_structure(raw)
+    assert structure == {
+        "ffn_type": "native_mtp_moe",
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+    }
+    bad = copy.deepcopy(raw)
+    bad["native_config"]["num_experts_per_tok"] = 999
+    with pytest.raises(ValueError, match="top-k"):
+        resolve_draft_structure(bad)
+
+
+def test_native_moe_plan_accepts_the_structure(tmp_path, monkeypatch):
     native = json.loads(
         (ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json").read_text()
     )["native_config"]
@@ -205,8 +222,15 @@ def test_native_moe_plan_fails_closed_until_its_structure_is_described(tmp_path,
     config.model.draft_model_config = str(
         ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json"
     )
-    with pytest.raises(PlanCompileError, match="Native MoE MTP"):
-        compile_execution_plan(config)
+    config.mooncake.hidden_dim = 2048
+    plan = compile_execution_plan(config).to_dict()
+    assert plan["workload"]["models"]["draft"]["structure"] == {
+        "ffn_type": "native_mtp_moe",
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+    }
 
 
 def test_native_moe_initialize_native_weights_roundtrip(tmp_path):

@@ -28,6 +28,21 @@ def resolve_draft_structure(raw: Mapping) -> dict:
                 "router_z_loss_coef", "moe_router_enable_expert_bias")):
             raise ValueError("Medusa heads have no FFN or expert routing")
         return {"ffn_type": "heads_only"}
+    if raw.get("architectures") == ["NativeMTPDraftModel"]:
+        native = raw.get("native_config")
+        if isinstance(native, Mapping) and native.get("model_type") == "qwen3_5_moe_text":
+            values = {
+                "num_experts": native.get("num_experts"),
+                "num_experts_per_tok": native.get("num_experts_per_tok"),
+                "moe_intermediate_size": native.get("moe_intermediate_size"),
+                "shared_expert_intermediate_size": native.get("shared_expert_intermediate_size"),
+            }
+            for key, value in values.items():
+                if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                    raise ValueError(f"Native MoE MTP {key} must be a positive integer")
+            if values["num_experts_per_tok"] > values["num_experts"]:
+                raise ValueError("Native MoE MTP top-k exceeds its routed expert count")
+            return {"ffn_type": "native_mtp_moe", **values}
     ffn_type = raw.get("ffn_type", "dense")
     if ffn_type not in {"dense", "qwen3_moe", "ling_moe"}:
         raise ValueError(f"Unsupported Draft ffn_type={ffn_type!r}")
