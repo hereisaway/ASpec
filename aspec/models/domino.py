@@ -14,6 +14,7 @@ import math
 import torch
 
 from aspec.models.dflash import DFlashModel
+from aspec.models.ops.fused_ce import ce_from_logits, use_fused_ce
 
 
 class DominoModel(DFlashModel):
@@ -91,6 +92,11 @@ class DominoModel(DFlashModel):
         if not 0.0 <= lambda_base <= 1.0:
             raise ValueError("Domino lambda_base must be a finite number in [0, 1]")
         self.lambda_base = lambda_base
+
+    def _ce_per_token(self, flat_logits, flat_targets):
+        if use_fused_ce(flat_logits, flat_targets):
+            return ce_from_logits(flat_logits, flat_targets)[0]
+        return super()._ce_per_token(flat_logits, flat_targets)
 
     def _training_loss(
         self,

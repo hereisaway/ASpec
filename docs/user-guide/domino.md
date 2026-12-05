@@ -265,6 +265,28 @@ sampled anchors produce both branches:
 second evaluation pass, and the mixed objective and trained correction head are
 unchanged by this reporting mode.
 
+### Loss epilogue
+
+On CUDA BF16 logits, `DominoModel._ce_per_token` dispatches both branches to the
+tiled `aspec.models.ops.fused_ce.ce_from_logits` epilogue. It saves BF16 logits
+and row statistics instead of FP32 `log_softmax`, and writes the BF16 gradient in
+backward. CPU, non-BF16, non-contiguous, unavailable Triton, whole-model compile
+and oversized backward buffers keep the PyTorch `F.cross_entropy` reference. The
+objective, checkpoint topology and exact-recovery state are unchanged.
+
+Loss-only benchmark on one H100 PCIe (rows 2048, vocab 151936, `lambda_base=0.3`,
+three warmup and ten measured iterations) via
+`python tools/performance/bench_domino_loss.py`:
+
+| Cell | Median | Peak extra |
+| --- | ---: | ---: |
+| PyTorch two-branch CE | 16.44 ms | 3.74 GB |
+| Tiled `ce_from_logits` | 2.87 ms | 2.49 GB |
+
+The measured loss and gradient norm matched exactly in that run. This isolates
+the two CE epilogues; it excludes the Draft backbone, Target inference,
+transport, optimizer, convergence, acceptance and serving throughput.
+
 ## Minimal numerical use
 
 Inside the [isolated Linux environment](installation.md):
