@@ -104,9 +104,12 @@ def test_nan_row_propagates():
     pad_targets = torch.zeros(64, device="cuda", dtype=torch.int64)
     pad_logits[:2] = logits
     pad_targets[:2] = targets
-    nll, _ = ce_from_logits(pad_logits, pad_targets)
-    ref_nll, _ = _reference(pad_logits, pad_targets)
+    pad_targets[0] = 31
+    nll, hits = ce_from_logits(pad_logits, pad_targets)
+    ref_nll, ref_hits = _reference(pad_logits, pad_targets)
     assert torch.isnan(nll[0])
+    assert hits[0].item() == 1
+    assert torch.equal(hits, ref_hits)
     torch.testing.assert_close(nll[1:], ref_nll[1:], rtol=1e-4, atol=1e-5)
 
 

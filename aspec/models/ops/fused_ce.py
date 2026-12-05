@@ -28,6 +28,7 @@ except Exception as exc:  # pragma: no cover - exercised by CPU fallback tests
     _TRITON_IMPORT_ERROR = exc
 
 _BLOCK_N = 2048
+_STATS = 5
 _MIN_ROWS = 64
 _MAX_EXACT_ARGMAX_VOCAB = 2**24
 _DLOGITS_BUDGET_BYTES = 2 * 1024**3
@@ -87,6 +88,7 @@ if not _triton_unavailable():
         Partials,
         V,
         TILES: tl.constexpr,
+        STATS: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
@@ -101,13 +103,18 @@ if not _triton_unavailable():
         arg_col = tile * BLOCK_N + tl.min(
             tl.where(z == tmax, local, BLOCK_N).to(tl.int32), 0
         ).to(tl.int64)
+        # PyTorch argmax treats NaN as larger than every finite value and
+        # returns the first NaN. Keep that column separately so a NaN row's
+        # hit indicator matches the reference even though tl.max ignores NaN.
+        nan_col = tl.min(tl.where(z != z, cols, V), 0)
         target = tl.load(Targets + row).to(tl.int64)
         target_val = tl.max(tl.where(cols == target, z, -float("inf")), 0)
-        base = (row * TILES + tile) * 4
+        base = (row * TILES + tile) * STATS
         tl.store(Partials + base, tmax)
         tl.store(Partials + base + 1, tsum)
         tl.store(Partials + base + 2, arg_col.to(tl.float32))
         tl.store(Partials + base + 3, target_val)
+        tl.store(Partials + base + 4, nan_col.to(tl.float32))
 
     @triton.jit
     def _merge_stats(
@@ -118,17 +125,19 @@ if not _triton_unavailable():
         Hits,
         Targets,
         TILES: tl.constexpr,
+        STATS: tl.constexpr,
         BLOCK_TILES: tl.constexpr,
         V: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         tile = tl.arange(0, BLOCK_TILES)
         valid = tile < TILES
-        base = (row * TILES + tile) * 4
+        base = (row * TILES + tile) * STATS
         tmax = tl.load(Partials + base, mask=valid, other=-float("inf"))
         tsum = tl.load(Partials + base + 1, mask=valid, other=0.0)
         arg_col = tl.load(Partials + base + 2, mask=valid, other=float(V))
         target_val = tl.load(Partials + base + 3, mask=valid, other=-float("inf"))
+        nan_col = tl.load(Partials + base + 4, mask=valid, other=float(V))
 
         row_max = tl.max(tmax, 0)
         total = tl.sum(
@@ -138,6 +147,8 @@ if not _triton_unavailable():
 
         best_val = tl.max(tmax, 0)
         best_col = tl.min(tl.where(tmax == best_val, arg_col, float(V)), 0)
+        first_nan = tl.min(nan_col, 0)
+        best_col = tl.where(first_nan < V, first_nan, best_col)
         target = tl.load(Targets + row).to(tl.int64)
         tl.device_assert(
             (target >= 0) & (target < V),
@@ -193,7 +204,7 @@ class _CEFromLogits(torch.autograd.Function):
         tiles = triton.cdiv(vocab, _BLOCK_N)
         block_tiles = triton.next_power_of_2(tiles)
         merge_warps = _NUM_WARPS_MERGE if block_tiles >= 32 else 1
-        partials = torch.empty((rows, tiles, 4), device=logits.device,
+        partials = torch.empty((rows, tiles, _STATS), device=logits.device,
                                dtype=torch.float32)
         row_max = torch.empty((rows,), device=logits.device, dtype=torch.float32)
         log_total = torch.empty((rows,), device=logits.device, dtype=torch.float32)
@@ -207,6 +218,7 @@ class _CEFromLogits(torch.autograd.Function):
                 partials,
                 vocab,
                 tiles,
+                _STATS,
                 _BLOCK_N,
                 num_warps=_NUM_WARPS_N,
                 enable_fp_fusion=False,
@@ -219,6 +231,7 @@ class _CEFromLogits(torch.autograd.Function):
                 hits,
                 targets,
                 tiles,
+                _STATS,
                 block_tiles,
                 vocab,
                 num_warps=merge_warps,

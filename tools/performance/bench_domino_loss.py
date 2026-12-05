@@ -71,6 +71,17 @@ def _make_inputs(args):
 
 
 def _reference_loss(base, corrected, targets, weights, lambda_base):
+    # This is the actual PyTorch fallback used by DFlashModel._ce_per_token:
+    # BF16 logits go straight into F.cross_entropy, with no explicit upcast.
+    corrected_ce = F.cross_entropy(corrected, targets, reduction="none")
+    base_ce = F.cross_entropy(base, targets, reduction="none")
+    mixed = (1.0 - lambda_base) * corrected_ce + lambda_base * base_ce
+    return (mixed * weights).sum()
+
+
+def _oracle_loss(base, corrected, targets, weights, lambda_base):
+    # Numerical oracle only: FP32 log-softmax, matching the fused kernel's
+    # internal accumulation rather than the BF16 fallback's output precision.
     corrected_ce = F.cross_entropy(corrected.float(), targets, reduction="none")
     base_ce = F.cross_entropy(base.float(), targets, reduction="none")
     mixed = (1.0 - lambda_base) * corrected_ce + lambda_base * base_ce
@@ -84,11 +95,10 @@ def _fused_loss(base, corrected, targets, weights, lambda_base):
     return (mixed * weights).sum()
 
 
-def _run_cell(name, args, inputs, fused):
+def _run_cell(name, args, inputs, loss_fn):
     base, corrected, targets, weights = inputs
     base = base.detach().clone().requires_grad_(True)
     corrected = corrected.detach().clone().requires_grad_(True)
-    loss_fn = _fused_loss if fused else _reference_loss
 
     def step():
         base.grad = None
@@ -100,32 +110,39 @@ def _run_cell(name, args, inputs, fused):
     for _ in range(args.warmup):
         step()
     torch.cuda.synchronize()
+    # Warmup leaves gradients that the measured steps release and recreate;
+    # exclude them from the baseline.
+    base.grad = None
+    corrected.grad = None
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     baseline = torch.cuda.memory_allocated()
 
     times = []
+    last_loss = None
     for _ in range(args.iters):
         start = torch.cuda.Event(enable_timing=True)
         end = torch.cuda.Event(enable_timing=True)
         start.record()
-        step()
+        last_loss = step()
         end.record()
         end.synchronize()
         times.append(start.elapsed_time(end))
 
-    loss = step()
+    # Capture the peak before the FP32 gradient-norm diagnostics allocate
+    # conversion and square temporaries.
+    torch.cuda.synchronize()
+    peak_extra = torch.cuda.max_memory_allocated() - baseline
     grad_norm = math.sqrt(
         float(base.grad.float().pow(2).sum())
         + float(corrected.grad.float().pow(2).sum())
     )
-    peak_extra = torch.cuda.max_memory_allocated() - baseline
     return {
         "cell": name,
         "timing": _summary(times),
         "peak_extra_bytes": int(peak_extra),
         "fingerprint": {
-            "loss": float(loss),
+            "loss": float(last_loss),
             "grad_norm": grad_norm,
         },
     }
@@ -140,24 +157,38 @@ def main():
         raise SystemExit("fused CE is not supported on this device/input")
 
     results = []
-    for name, fused in (("reference", False), ("fused", True)):
+    for name, loss_fn in (
+        ("reference", _reference_loss),
+        ("oracle", _oracle_loss),
+        ("fused", _fused_loss),
+    ):
         torch.cuda.empty_cache()
-        results.append(_run_cell(name, args, inputs, fused))
+        results.append(_run_cell(name, args, inputs, loss_fn))
         torch.cuda.synchronize()
 
     by_cell = {result["cell"]: result for result in results}
     reference = by_cell["reference"]
+    oracle = by_cell["oracle"]
     fused = by_cell["fused"]
-    loss_delta = abs(fused["fingerprint"]["loss"] - reference["fingerprint"]["loss"])
-    loss_rel = loss_delta / max(abs(reference["fingerprint"]["loss"]), 1e-12)
-    grad_delta = abs(fused["fingerprint"]["grad_norm"] - reference["fingerprint"]["grad_norm"])
-    grad_rel = grad_delta / max(reference["fingerprint"]["grad_norm"], 1e-12)
+
+    def _rel(actual, expected):
+        return abs(actual - expected) / max(abs(expected), 1e-12)
+
+    fused_loss_rel = _rel(
+        fused["fingerprint"]["loss"], oracle["fingerprint"]["loss"])
+    fused_grad_rel = _rel(
+        fused["fingerprint"]["grad_norm"], oracle["fingerprint"]["grad_norm"])
+    reference_loss_rel = _rel(
+        reference["fingerprint"]["loss"], oracle["fingerprint"]["loss"])
+    reference_grad_rel = _rel(
+        reference["fingerprint"]["grad_norm"], oracle["fingerprint"]["grad_norm"])
     saving_ms = reference["timing"]["median_ms"] - fused["timing"]["median_ms"]
     report = {
         "script": "tools/performance/bench_domino_loss.py",
         "scope": "Domino two-branch CE epilogue forward+backward on synthetic "
-                 "Qwen3-8B-shaped logits; no Draft/Target forward, transport, "
-                 "optimizer, convergence, acceptance or serving claims",
+                 "Qwen3-8B-shaped logits (BF16 fallback, FP32 oracle, fused "
+                 "tiled path); no Draft/Target forward, transport, optimizer, "
+                 "convergence, acceptance or serving claims",
         "config": {
             "rows": args.rows,
             "vocab": args.vocab,
@@ -181,10 +212,10 @@ def main():
         "derived": {
             "saving_ms": saving_ms,
             "speedup": reference["timing"]["median_ms"] / fused["timing"]["median_ms"],
-            "loss_abs_delta": loss_delta,
-            "loss_rel_delta": loss_rel,
-            "grad_norm_abs_delta": grad_delta,
-            "grad_norm_rel_delta": grad_rel,
+            "fused_vs_oracle_loss_rel_delta": fused_loss_rel,
+            "fused_vs_oracle_grad_norm_rel_delta": fused_grad_rel,
+            "reference_vs_oracle_loss_rel_delta": reference_loss_rel,
+            "reference_vs_oracle_grad_norm_rel_delta": reference_grad_rel,
         },
         "parity_tolerance": _PARITY_TOL,
     }
@@ -192,10 +223,11 @@ def main():
     print(text)
     with open(args.out, "w", encoding="utf-8") as handle:
         handle.write(text + "\n")
-    if not (loss_rel <= _PARITY_TOL and grad_rel <= _PARITY_TOL):
+    if not (fused_loss_rel <= _PARITY_TOL and fused_grad_rel <= _PARITY_TOL):
         raise SystemExit(
-            f"fused loss/gradient fingerprint diverged beyond {_PARITY_TOL:g}; "
-            f"the timings in {args.out} do not describe the same objective"
+            f"fused loss/gradient fingerprint diverged from the FP32 oracle "
+            f"beyond {_PARITY_TOL:g}; the timings in {args.out} do not describe "
+            f"the same objective"
         )
 
 
