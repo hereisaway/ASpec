@@ -446,12 +446,33 @@ def test_eval_log_uses_final_objective(monkeypatch):
     fake._aggregate_eval_metrics = lambda all_metrics: {
         "eval/avg_loss": 1.75,
         "eval/avg_acc": 0.5,
-        "eval/sim_acc_len": 2.0,
+        "eval/simulated_acc_len": 2.0,
     }
     fake._prediction_metric_prefix = lambda: ""
     DFlashTrainer.eval_from_cache(fake)
     assert any("loss=1.7500" in message for message in logs)
+    assert any("sim_acc_len=2.00" in message for message in logs)
     assert not any("loss=0.0000" in message for message in logs)
+
+
+def test_eval_log_reads_suffix_acceptance_length(monkeypatch):
+    logs = []
+    monkeypatch.setattr(dflash_trainer_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dflash_trainer_module.logger, "info", logs.append)
+    fake = SimpleNamespace()
+    fake._eval_cache = [{"x": 1}]
+    fake.args = SimpleNamespace(micro_batch_size=1)
+    fake.model = SimpleNamespace(eval=lambda: None, train=lambda: None)
+    fake._eval_collator = lambda chunk: {"x": 1}
+    fake.eval_forward = lambda batch: {}
+    fake._aggregate_eval_metrics = lambda all_metrics: {
+        "eval/avg_loss": 1.75,
+        "eval/avg_acc": 0.5,
+        "eval/suffix_simulated_acc_len": 3.5,
+    }
+    fake._prediction_metric_prefix = lambda: "suffix_"
+    DFlashTrainer.eval_from_cache(fake)
+    assert any("suffix_sim_acc_len=3.50" in message for message in logs)
 
 
 def test_dspine_loss_components_pool_like_the_objective(monkeypatch):

@@ -710,7 +710,7 @@ class DFlashTrainer(Trainer):
                 f"eval: loss={metrics.get('eval/avg_loss', 0.0):.4f}, "
                 f"acc={metrics.get('eval/avg_acc', 0.0):.4f}, "
                 f"{prefix}sim_acc_len="
-                f"{metrics.get(f'eval/{prefix}sim_acc_len', 0.0):.2f}"
+                f"{metrics.get(f'eval/{prefix}simulated_acc_len', 0.0):.2f}"
             )
         return metrics
 
