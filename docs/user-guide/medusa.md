@@ -53,14 +53,19 @@ The current path fails closed outside the following:
 
 The objective uses a Medusa-specific fused epilogue when the selected rows are
 CUDA BF16 and Triton is available; otherwise it keeps the reference path. The
-fused path gathers one head's selected rows once, applies the residual block
-once, runs one wide vocabulary GEMM per row chunk, and replaces per-chunk FP32
-logits, `argmax` and CE with a tiled Triton CE/argmax/dlogits epilogue. It
-issues one `dW` GEMM per head when the full BF16 dlogits buffer fits the
-backward budget; longer selections accumulate `dW` per token chunk instead of
-per 128-token chunk. CPU, unsupported dtypes/devices/shapes,
-unavailable Triton, whole-model compile and very short selections use the
-reference path; `tests/cpu/test_medusa.py` pins that path unchanged.
+fused path gathers one head's selected rows once and applies the residual block
+once. When the BF16 logits are retained for backward it runs one whole-head
+vocabulary GEMM that writes directly into the retained buffer; only the
+recompute path still projects one bounded row chunk at a time. Either mode
+replaces materialized FP32 logits, `argmax` and CE with a tiled Triton
+CE/argmax/dlogits epilogue. It issues one `dW` GEMM per head when the full BF16
+dlogits buffer fits the backward budget; longer selections accumulate `dW` per
+token chunk instead of per 128-token chunk. CPU, unsupported dtypes/devices/
+shapes, unavailable Triton, whole-model compile and very short selections use
+the reference path. The fused path also requires a BF16 *effective* projection
+dtype: autocast narrows FP32 inputs to its dtype, and FP16 autocast narrows
+BF16 inputs to FP16 as well, which selects the reference path.
+`tests/cpu/test_medusa.py` pins that path unchanged.
 
 `gradient_checkpointing` still bounds the dominant vocabulary-logit memory
 through an internal 8 GiB budget; the residual block is applied once and its
@@ -91,6 +96,17 @@ gradients; it includes gradient buffers and excludes optimizer state. Both
 paths use the first (lowest) maximal index on argmax ties, matching PyTorch's
 documented first-maximum rule; ties are not a parity exception. Any metric
 difference must come from projected logits.
+
+The fused row predates the whole-head retained projection. The same loss-only
+cell measured 731.07 ms (median, p90 731.91) before and 709.59 ms (median, p90
+709.82) after (-2.94%) in a back-to-back L20 A/B at torch 2.8.0+cu121 and
+Triton 3.4.0; both are the median of 30 measured iterations after 10 warmup
+iterations, with unchanged peak memory and identical loss/gradient
+fingerprints. The "before" tree is `main` at `0429713`; the "after" tree is
+this branch's whole-head retained projection (the later dtype and
+documentation commits leave the BF16 path unchanged). Both runs used
+`python tools/performance/bench_medusa_loss.py --mode both --fused-logits auto
+--warmup 10 --iters 30` on the same host.
 
 The restructure is a script-only attribution cell, not a shipped path. The
 reference and fused loss fingerprints are close but not bitwise equal:

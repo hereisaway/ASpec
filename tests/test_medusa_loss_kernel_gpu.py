@@ -222,6 +222,34 @@ def test_nonfinite_input_produces_nonfinite_nll():
     assert torch.isnan(ref_nll[0])
 
 
+def test_all_negative_inf_logits_propagate_nan():
+    tokens, hidden, vocab = 128, 64, 4096
+    x = torch.full((tokens, hidden), float("-inf"), device="cuda",
+                   dtype=torch.bfloat16, requires_grad=True)
+    w = torch.ones(vocab, hidden, device="cuda", dtype=torch.bfloat16,
+                   requires_grad=True)
+    targets = torch.randint(0, vocab, (tokens,), device="cuda")
+    nll, _ = medusa_head_ce(x, w, targets, save_logits=True)
+    ref_nll, _ = _reference(x.detach(), w.detach(), targets)
+    assert torch.isnan(nll).all()
+    assert torch.isnan(ref_nll).all()
+    nll.sum().backward()
+    assert torch.isnan(x.grad).all()
+    assert torch.isnan(w.grad).all()
+
+
+def test_autocast_dtype_mismatch_falls_back():
+    # F.linear narrows BF16 inputs to FP16 under FP16 autocast, so the fused
+    # BF16 epilogue must not run there.
+    x, w, targets = _tensors(128, 64, 4096)
+    with torch.autocast("cuda", dtype=torch.float16):
+        assert not use_fused_medusa_ce(x, w)
+        with pytest.raises(ValueError, match="autocast"):
+            medusa_head_ce(x, w, targets)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        assert use_fused_medusa_ce(x, w)
+
+
 def _small_model(gradient_checkpointing):
     config = MedusaConfig(
         hidden_size=32,
