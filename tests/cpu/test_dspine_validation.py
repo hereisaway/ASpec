@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from tools.validation.dspine_one_step_parity import (
+    _assert_finite,
     build_fixture,
     compare_reports,
     load_fixture,
@@ -46,6 +47,34 @@ def test_compare_rejects_a_different_fixture():
     result = compare_reports(first, second)
     assert not result["ok"]
     assert "fixture_sha256 differs" in result["mismatches"]
+
+
+def test_compare_rejects_missing_and_per_position_mismatches():
+    fixture = build_fixture(seed=9)
+    reference = run_fixture(fixture)
+    missing = json.loads(json.dumps(reference))
+    missing["gradients"] = {}
+    result = compare_reports(reference, missing)
+    assert not result["ok"]
+    assert any("gradients" in mismatch for mismatch in result["mismatches"])
+
+    shifted = json.loads(json.dumps(reference))
+    shifted["loss_per_position"][-1] += 1.0
+    result = compare_reports(reference, shifted)
+    assert not result["ok"]
+    assert any("loss_per_position" in mismatch for mismatch in result["mismatches"])
+
+    shortened = json.loads(json.dumps(reference))
+    shortened["acc_per_position"] = shortened["acc_per_position"][:-1]
+    result = compare_reports(reference, shortened)
+    assert not result["ok"]
+    assert any("length" in mismatch for mismatch in result["mismatches"])
+
+
+def test_non_finite_measurements_are_rejected():
+    report = {"loss": 1.0, "logits": {"mean": float("inf")}}
+    with pytest.raises(ValueError, match="non-finite"):
+        _assert_finite(report)
 
 
 def test_cli_prepare_run_and_compare(tmp_path):

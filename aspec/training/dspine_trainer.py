@@ -312,6 +312,7 @@ class DSpineTrainer(DFlashTrainer):
             return metrics
         metrics["eval/avg_loss"] = objective
         if not dist.is_initialized() or dist.get_rank() == 0:
+            prefix = self._prediction_metric_prefix()
             logger.info(
                 "dspine eval: loss=%.4f backbone_ce=%.4f refinement_ce=%.4f "
                 "alignment=%.4f backbone_acc=%.4f refinement_acc=%.4f "
@@ -322,7 +323,7 @@ class DSpineTrainer(DFlashTrainer):
                 metrics.get("eval/dspine/alignment_loss", 0.0),
                 metrics.get("eval/dspine/backbone_acc", 0.0),
                 metrics.get("eval/dspine/refinement_acc", 0.0),
-                metrics.get("eval/simulated_acc_len", 0.0),
+                metrics.get(f"eval/{prefix}simulated_acc_len", 0.0),
             )
         return metrics
 

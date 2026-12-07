@@ -286,17 +286,30 @@ def compare_reports(
         mismatches.extend(
             _compare_value(key, reference.get(key), actual.get(key), rtol=rtol, atol=atol)
         )
+    for name in ("loss_per_position", "acc_per_position", "count_per_position"):
+        ref_vector = reference.get(name) or []
+        got_vector = actual.get(name) or []
+        if len(ref_vector) != len(got_vector):
+            mismatches.append(f"{name}: length {len(ref_vector)} vs {len(got_vector)}")
+            continue
+        for index, (ref_value, got_value) in enumerate(zip(ref_vector, got_vector)):
+            mismatches.extend(
+                _compare_value(
+                    f"{name}[{index}]", ref_value, got_value, rtol=rtol, atol=atol
+                )
+            )
     for section in ("components", "logits", "gradients"):
         ref = reference.get(section) or {}
         got = actual.get(section) or {}
-        if section == "components":
-            for key in sorted(set(ref) & set(got)):
-                mismatches.extend(
-                    _compare_value(key, ref[key], got[key], rtol=rtol, atol=atol)
-                )
-        else:
+        if set(ref) != set(got):
+            mismatches.append(
+                f"{section}: keys {sorted(set(ref) ^ set(got))} differ"
+            )
+        for key in sorted(set(ref) & set(got)):
             mismatches.extend(
-                _compare_value(section, ref, got, rtol=rtol, atol=atol)
+                _compare_value(
+                    f"{section}.{key}", ref[key], got[key], rtol=rtol, atol=atol
+                )
             )
     return {
         "ok": not mismatches,
@@ -318,6 +331,17 @@ def _parse_dtype(name: str) -> torch.dtype:
     if name not in mapping:
         raise ValueError(f"unsupported dtype: {name}")
     return mapping[name]
+
+
+def _assert_finite(value, path: str = "report") -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _assert_finite(item, f"{path}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _assert_finite(item, f"{path}[{index}]")
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"non-finite measurement at {path}: {value}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -358,16 +382,22 @@ def main(argv: list[str] | None = None) -> int:
             digest_logits=args.digest_logits,
             attention_backend=args.attention_backend,
         )
+        _assert_finite(report)
         Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.output).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        Path(args.output).write_text(
+            json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        )
         if args.reference:
             reference = json.loads(Path(args.reference).read_text())
+            _assert_finite(reference, "reference")
             result = compare_reports(reference, report)
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0 if result["ok"] else 1
         return 0
     reference = json.loads(Path(args.reference).read_text())
     report = json.loads(Path(args.report).read_text())
+    _assert_finite(reference, "reference")
+    _assert_finite(report, "report")
     result = compare_reports(reference, report, rtol=args.rtol, atol=args.atol)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0 if result["ok"] else 1

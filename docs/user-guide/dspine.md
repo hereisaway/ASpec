@@ -65,8 +65,9 @@ Held-out evaluation reuses the same forward and sampled anchors and reports:
   argmax and the refined shortlist argmax can be compared on the same rows;
 - the usual per-position backbone `eval/ploss_i` / `eval/acc_i` and
   `eval/simulated_acc_len`;
-- `eval/dspine/replacement_probability`, which records the schedule actually
-  used for the eval step.
+- `eval/dspine/replacement_probability`, which records the scheduled training
+  probability for the current step; evaluation runs in `model.eval()` and does
+  not apply predecessor replacement.
 
 Component pairs are pooled by numerator and eligible denominator across the
 evaluation set and the data-parallel group before one division. This keeps a

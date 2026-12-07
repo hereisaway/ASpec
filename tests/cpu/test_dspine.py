@@ -103,6 +103,21 @@ def test_forward_initializes_transfer_space_and_backpropagates():
     assert gradients and all(g is not None and torch.isfinite(g).all() for g in gradients)
 
 
+def test_held_out_accuracy_uses_unclamped_support():
+    torch.manual_seed(4)
+    model = make_model()
+    inputs = make_inputs()
+    inputs["loss_mask"] = torch.zeros_like(inputs["loss_mask"])
+    _, accuracy, _, _, _, components, _ = model(
+        **inputs, global_step=0, total_steps=1,
+    )
+    assert float(accuracy) == 0.0
+    for key in ("dspine/backbone_acc", "dspine/refinement_acc"):
+        numerator, denominator = components[key]
+        assert float(denominator) == 0.0
+        assert float(numerator) == 0.0
+
+
 def test_transfer_space_codes_are_normalized_and_readouts_use_pca():
     model = make_model()
     head = torch.randn(32, 16)

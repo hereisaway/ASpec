@@ -557,6 +557,32 @@ def test_dspine_eval_logs_held_out_components(monkeypatch):
     )
 
 
+def test_dspine_eval_log_uses_prediction_prefix(monkeypatch):
+    trainer = _mount_trainer(monkeypatch, _trainer_args())
+    logs = []
+    monkeypatch.setattr(dspine_trainer_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(
+        dspine_trainer_module.logger,
+        "info",
+        lambda message, *args: logs.append(message % args if args else message),
+    )
+    monkeypatch.setattr(
+        DSpineTrainer,
+        "_prediction_metric_prefix",
+        lambda self: "suffix_",
+    )
+    monkeypatch.setattr(
+        DFlashTrainer,
+        "_aggregate_eval_metrics",
+        lambda self, all_step_metrics: {
+            "eval/dspine/loss": 1.0,
+            "eval/suffix_simulated_acc_len": 2.5,
+        },
+    )
+    trainer._aggregate_eval_metrics([])
+    assert any("sim_acc_len=2.50" in message for message in logs)
+
+
 @pytest.mark.parametrize(
     "missing",
     ["empty", "dspine", "dspine_total_steps", "loss", "is_causal", "dspine_config"],
