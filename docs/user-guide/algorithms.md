@@ -80,13 +80,16 @@ promotion, Target bindings and consumer/acceptance validation remain pending.
 
 ## DSpine
 
-The [DSpine model/loss API](dspine.md) adds adjacent-token injection, persistent
-transfer codes and last-write candidate refinement on the retained DFlash block
-backbone. The objective combines backbone CE/L1, refinement CE/L1 and a
-transfer-code alignment term with an explicit warmup/replacement schedule. This
-increment is model/loss only: dense full attention, padded inputs, CP1 and
-non-packing. Trainer, recipe, exact resume, export and consumer/acceptance
-validation remain pending.
+The [DSpine API](dspine.md) adds adjacent-token injection, persistent transfer
+codes and last-write candidate refinement on the retained DFlash block backbone.
+The objective combines backbone CE/L1, microbatch-finalized refinement CE/L1 and
+a transfer-code alignment term with an explicit warmup/replacement schedule.
+Training replays each accumulation window without gradients to pool one detached
+`alignment_ce`, restores the RNG state, then runs the real forward/backward over
+the same microbatches. Scope is dense full attention, FlexAttention, padded
+inputs, CP1 and non-packing; Plan and exact resume pin the DSpine objective and
+config. A runnable recipe, export, consumer/acceptance validation and a bounded
+SpecForge comparison remain pending.
 
 ## EAGLE4: two stages
 

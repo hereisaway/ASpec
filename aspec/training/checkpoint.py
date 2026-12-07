@@ -90,7 +90,7 @@ def _logical_training_topology(args: Any, world_size: int) -> dict[str, Any]:
             key: getattr(args, key, None)
             for key in ("ttt_length", "loss_type", "lk_eta", "ploss_weights")
         }
-    elif getattr(args, "draft_algorithm", None) in {"dflash", "dflash2", "dspark", "domino", "jetspec"}:
+    elif getattr(args, "draft_algorithm", None) in {"dflash", "dflash2", "dspark", "domino", "dspine", "jetspec"}:
         topology["training_objective"] = {
             "block_size": int(args.dflash_block_size),
             "anchor_sampling_scope": getattr(args, "anchor_sampling_scope", "row"),
@@ -105,7 +105,7 @@ def _logical_training_topology(args: Any, world_size: int) -> dict[str, Any]:
                 for name, default in (("temperature", 1.0), ("top_p", 1.0), ("top_k", -1)):
                     key = f"l1_{side}_{name}"
                     topology["training_objective"][key] = getattr(args, f"dspark_{key}", default)
-        elif args.draft_algorithm in {"domino", "jetspec"}:
+        elif args.draft_algorithm in {"domino", "dspine", "jetspec"}:
             fields += ("loss_objective",)
         else:
             fields += ("loss_objective", "dpace_alpha")
@@ -145,6 +145,19 @@ def _logical_training_topology(args: Any, world_size: int) -> dict[str, Any]:
             )
             topology["training_objective"]["loss_decay_gamma"] = getattr(
                 args, "jetspec_loss_decay_gamma", 0.0
+            )
+        if args.draft_algorithm == "dspine":
+            topology["training_objective"]["loss"] = (
+                "dspine_backbone_refinement_alignment"
+            )
+            config = getattr(args, "draft_model_config_obj", None)
+            options = dict(getattr(config, "dspine_config", {}) or {})
+            topology["training_objective"]["dspine"] = options
+            topology["training_objective"]["alignment_ce"] = "window_backbone_ce"
+            topology["training_objective"]["dspine_total_steps"] = int(
+                getattr(args, "lr_total_steps", None)
+                or getattr(args, "num_train_steps", None)
+                or 0
             )
     if "training_objective" in topology:
         fields = ("max_seq_length", "micro_batch_size", "draft_accumulation_steps",
@@ -217,7 +230,7 @@ def _validate_exact_resume_topology(args: Any, metadata: dict[str, Any], *, chec
                     raise RuntimeError(f"Exact resume cannot change dspark_{key}; use weights-only initialization")
     # Checkpoints predating this option always sampled per physical row.
     # Missing semantic identity must not authorize a switch to per-sample training.
-    if (getattr(args, "draft_algorithm", None) in {"dspark", "dflash", "dflash2", "domino", "jetspec"}
+    if (getattr(args, "draft_algorithm", None) in {"dspark", "dflash", "dflash2", "domino", "dspine", "jetspec"}
             and ((saved_topology or {}).get("training_objective") or {}).get(
                 "anchor_sampling_scope", "row"
             ) != getattr(args, "anchor_sampling_scope", "row")):
@@ -249,8 +262,12 @@ def _validate_exact_resume_topology(args: Any, metadata: dict[str, Any], *, chec
     ):
         raise RuntimeError("Exact resume cannot change a legacy full-attention checkpoint to SWA")
     if saved_topology is None:
-        if getattr(args, "draft_algorithm", None) in {"domino", "jetspec"}:
-            name = "Domino" if args.draft_algorithm == "domino" else "JetSpec"
+        if getattr(args, "draft_algorithm", None) in {"domino", "dspine", "jetspec"}:
+            name = {
+                "domino": "Domino",
+                "dspine": "DSpine",
+                "jetspec": "JetSpec",
+            }[args.draft_algorithm]
             raise RuntimeError(
                 f"Exact resume requires training_topology for {name} checkpoints; "
                 "use continual_training=true for a weights-only new stage."
@@ -306,6 +323,28 @@ def _validate_exact_resume_topology(args: Any, metadata: dict[str, Any], *, chec
         if missing:
             raise RuntimeError(
                 "Exact resume requires complete JetSpec training_topology; "
+                f"missing {missing}. Use continual_training=true for a "
+                "weights-only new stage."
+            )
+    if getattr(args, "draft_algorithm", None) == "dspine":
+        objective = saved_topology.get("training_objective") or {}
+        semantics = saved_topology.get("draft_model_semantics") or {}
+        missing = [
+            key for key in (
+                "dspine", "dspine_total_steps", "block_size", "loss",
+                "loss_decay_gamma", "ce_loss_alpha", "l1_loss_alpha",
+            )
+            if key not in objective
+        ]
+        missing += [
+            key for key in (
+                "architectures", "block_size", "is_causal", "dspine_config",
+            )
+            if key not in semantics
+        ]
+        if missing:
+            raise RuntimeError(
+                "Exact resume requires complete DSpine training_topology; "
                 f"missing {missing}. Use continual_training=true for a "
                 "weights-only new stage."
             )

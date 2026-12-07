@@ -668,8 +668,8 @@ class Trainer(abc.ABC):
         grad_norm = None
 
         perf = self._enable_perf_metrics
+        data_time = 0.0
         if perf:
-            data_time = 0.0
             compute_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
             t_data_start = time.time()
 
@@ -681,7 +681,18 @@ class Trainer(abc.ABC):
         _set_grad_sync = getattr(_model, "set_requires_gradient_sync", None)
         _no_sync = getattr(_model, "no_sync", None) if _set_grad_sync is None else None
 
-        batches = self.prof.iterate_train_actor(self._iter_batches_from_queue(num_batches))
+        batches = self._prepare_train_window(
+            self._iter_batches_from_queue(num_batches), step, num_batches
+        )
+        prepass_events = getattr(self, "_prepass_events", None)
+        self._prepass_events = None
+        self._window_prepass_seconds = 0.0
+        self._pending_prepass_events = (
+            prepass_events if perf and prepass_events is not None else None
+        )
+        if self._pending_prepass_events is not None:
+            compute_events.append(self._pending_prepass_events)
+        batches = self.prof.iterate_train_actor(batches)
         for batch_idx, batch in enumerate(batches):
             is_last = batch_idx == num_batches - 1
             work_items = batch.pop("_aspec_work", None)
@@ -745,6 +756,7 @@ class Trainer(abc.ABC):
                 f"Training step {step} received {len(all_step_metrics)} batches; "
                 f"expected {num_batches}"
             )
+        data_time = self._finalize_prepass_timing(perf, data_time)
         self.global_step += 1
         if self._work_lifecycle_enabled:
             if self.global_step in self._committed_work_by_step:
@@ -776,6 +788,23 @@ class Trainer(abc.ABC):
 
     def _iter_batches_from_queue(self, num_batches: int):
         yield from itertools.islice(self.data_fetcher, num_batches)
+
+    def _prepare_train_window(self, batches, step: int, num_batches: int):
+        """Hook for trainers that need to inspect an accumulation window first."""
+        return batches
+
+    def _finalize_prepass_timing(self, perf: bool, data_time: float) -> float:
+        """Read deferred prepass events after the window has synchronized."""
+        events = getattr(self, "_pending_prepass_events", None)
+        self._pending_prepass_events = None
+        if not perf or events is None:
+            return data_time
+        # The end event may still be queued right after preparation. Read it
+        # only here, where the existing compute events are already read, and
+        # move its time out of queue-fetch accounting.
+        prepass_start, prepass_end = events
+        self._window_prepass_seconds = prepass_start.elapsed_time(prepass_end) / 1000.0
+        return max(0.0, data_time - self._window_prepass_seconds)
 
     # ------------------------------------------------------------------
     # Checkpointing & persistence

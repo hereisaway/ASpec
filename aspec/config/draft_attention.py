@@ -421,6 +421,7 @@ def resolve_draft_attention(raw: Mapping) -> dict:
                              else kind == "sliding_attention") else "bidirectional"
                 for kind in schedule
             ] if raw.get("architectures") == ["DFlash2DraftModel"]
+            else "causal" if raw.get("architectures") == ["DSpineDraftModel"]
             else "bidirectional"
         ),
     }

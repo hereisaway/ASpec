@@ -468,6 +468,8 @@ class DFlashTrainer(Trainer):
                 raise ValueError("Target-side MTP conditioning requires aligned mtp_hidden_states")
             prefix_kwargs["draft_prefix"] = MTPPrefix(mtp[:, 1:].to(device, non_blocking=True).detach())
 
+        model_kwargs = self._model_forward_kwargs()
+
         (
             loss,
             accuracy,
@@ -489,6 +491,7 @@ class DFlashTrainer(Trainer):
             packed_document_lengths=batch.get("packed_document_lengths"),
             attention_mask=attention_mask,
             **prefix_kwargs,
+            **model_kwargs,
         )
 
         return (
@@ -500,6 +503,10 @@ class DFlashTrainer(Trainer):
             loss_components,
             loss_terms,
         )
+
+    def _model_forward_kwargs(self) -> dict:
+        """Extra kwargs for the training wrapper (subclass hook)."""
+        return {}
 
     def _backward(self, loss: torch.Tensor, accumulation_steps: int = 1) -> torch.Tensor:
         scaled_loss = loss / accumulation_steps
@@ -665,7 +672,11 @@ class DFlashTrainer(Trainer):
         packed = torch.stack(totals)
         if dist.is_initialized() and dist.get_world_size() > 1:
             dist.all_reduce(packed, op=dist.ReduceOp.SUM)
-        pooled = (packed[:, 0] / packed[:, 1].clamp(min=1e-6)).tolist()
+        denominator = packed[:, 1]
+        pooled = (
+            packed[:, 0]
+            / denominator.where(denominator > 0, torch.ones_like(denominator))
+        ).tolist()
         return {f"{prefix}{key}": value for key, value in zip(keys, pooled, strict=True)}
 
     def eval_from_cache(self) -> dict:
@@ -692,7 +703,16 @@ class DFlashTrainer(Trainer):
 
         self.model.train()
 
-        return self._aggregate_eval_metrics(all_metrics)
+        metrics = self._aggregate_eval_metrics(all_metrics)
+        if dist.get_rank() == 0:
+            prefix = self._prediction_metric_prefix()
+            logger.info(
+                f"eval: loss={metrics.get('eval/avg_loss', 0.0):.4f}, "
+                f"acc={metrics.get('eval/avg_acc', 0.0):.4f}, "
+                f"{prefix}sim_acc_len="
+                f"{metrics.get(f'eval/{prefix}simulated_acc_len', 0.0):.2f}"
+            )
+        return metrics
 
     def _prediction_metric_prefix(self) -> str:
         """MTP observations cover the unknown suffix conditional on visible T1."""
@@ -750,13 +770,6 @@ class DFlashTrainer(Trainer):
             metrics[f"eval/{prefix}acc_{i}"] = pred_acc_pp[i].item()
 
         metrics.update(loss_components)
-
-        if dist.get_rank() == 0:
-            logger.info(
-                f"eval: loss={weighted_avg_loss:.4f}, acc={avg_acc:.4f}, "
-                f"{prefix}sim_acc_len={simulated_acc_len:.2f}"
-            )
-
         return metrics
 
     # ------------------------------------------------------------------

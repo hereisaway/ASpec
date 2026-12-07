@@ -28,6 +28,7 @@ from aspec.models.draft.dspark import (
     K3DSparkConfig,
     K3DSparkModel,
 )
+from aspec.models.draft.dspine import DSpineConfig, DSpineDraftModel
 from aspec.models.draft.jetspec import JetSpecConfig, JetSpecDraftModel
 
 __all__ = [
@@ -39,6 +40,8 @@ __all__ = [
     "DFlash2DraftModel",
     "DominoConfig",
     "DominoDraftModel",
+    "DSpineConfig",
+    "DSpineDraftModel",
     "JetSpecConfig",
     "JetSpecDraftModel",
     "DSparkConfig",

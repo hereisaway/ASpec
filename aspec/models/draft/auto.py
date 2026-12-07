@@ -35,6 +35,7 @@ from aspec.models.draft.dspark import (
     K3DSparkConfig,
     K3DSparkModel,
 )
+from aspec.models.draft.dspine import DSpineConfig, DSpineDraftModel
 from aspec.models.draft.eagle4 import Eagle4DraftModel
 from aspec.models.draft.jetspec import JetSpecConfig, JetSpecDraftModel
 from aspec.models.draft.llama3_eagle import LlamaForCausalLMEagle3
@@ -69,6 +70,7 @@ class AutoEagle3DraftModel(AutoModelForCausalLMBase):
         NativeMTPConfig: NativeMTPDraftModel,
         MedusaConfig: MedusaDraftModel,
         DominoConfig: DominoDraftModel,
+        DSpineConfig: DSpineDraftModel,
         JetSpecConfig: JetSpecDraftModel,
         DFlashConfig: DFlashDraftModel,
         DFlash2Config: DFlash2DraftModel,
@@ -94,6 +96,7 @@ class AutoDraftModelConfig:
         "NativeMTPDraftModel": NativeMTPConfig,
         "MedusaDraftModel": MedusaConfig,
         "DominoDraftModel": DominoConfig,
+        "DSpineDraftModel": DSpineConfig,
         "JetSpecDraftModel": JetSpecConfig,
         "DFlashDraftModel": DFlashConfig,
         "DFlash2DraftModel": DFlash2Config,

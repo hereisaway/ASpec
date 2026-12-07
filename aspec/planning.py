@@ -530,6 +530,58 @@ def _load_draft_descriptor(config: DictConfig) -> dict[str, Any]:
                 "JetSpec forward KL requires inference.store_last_hidden_states=true"
             )
 
+    if family == "dspine":
+        from aspec.models.draft.dspine import DSpineConfig
+
+        try:
+            raw = DSpineConfig.from_dict(raw).to_dict()
+        except (ValueError, TypeError) as exc:
+            raise PlanCompileError(str(exc)) from exc
+        if raw["block_size"] != _select(config, "training.dflash_block_size"):
+            raise PlanCompileError(
+                "DSpine block_size must match training.dflash_block_size"
+            )
+        if raw["hidden_size"] != raw.get("target_hidden_size"):
+            raise PlanCompileError(
+                "DSpine requires hidden_size == target_hidden_size so the "
+                "Target output head can initialize the transfer space"
+            )
+        if raw.get("cudnn_gqa_mode", "auto") != "auto":
+            raise PlanCompileError(
+                "DSpine requires cudnn_gqa_mode=auto; the FlexAttention mask "
+                "controls block visibility"
+            )
+        backend = _select(config, "training.attention_backend")
+        if backend != "flex_attention":
+            raise PlanCompileError(
+                "DSpine requires training.attention_backend=flex_attention; "
+                "that is the masked block-attention path the CUDA dispatcher uses"
+            )
+        if _select(config, "training.draft_context_parallel_size", 1) != 1:
+            raise PlanCompileError(
+                "DSpine currently supports draft_context_parallel_size=1"
+            )
+        if _select(config, "training.dflash_packing", False):
+            raise PlanCompileError(
+                "DSpine does not support sequence packing; set "
+                "training.dflash_packing=false"
+            )
+        if _select(config, "training.compile_model", False):
+            raise PlanCompileError("DSpine whole-model compile has not been enabled")
+        if _select(config, "training.dflash_loss_objective") != "decay":
+            raise PlanCompileError("DSpine supports the decay loss objective only")
+        if (_select(config, "training.dflash_ce_loss_alpha") != 1.0
+                or _select(config, "training.dflash_l1_loss_alpha") != 0.0):
+            raise PlanCompileError(
+                "DSpine replaces the CE/L1 mix; set dflash_ce_loss_alpha=1.0 "
+                "and dflash_l1_loss_alpha=0.0"
+            )
+        if not _select(config, "inference.store_last_hidden_states", False):
+            raise PlanCompileError(
+                "DSpine requires inference.store_last_hidden_states=true for "
+                "the teacher distribution"
+            )
+
     target_layer_ids = raw.get("target_layer_ids")
     if not isinstance(target_layer_ids, list) or not target_layer_ids:
         raise PlanCompileError(
@@ -829,6 +881,7 @@ def _load_draft_descriptor(config: DictConfig) -> dict[str, Any]:
         "domino_pure_draft_prefix_len": raw.get("pure_draft_prefix_len"),
         "domino_emb_dim": raw.get("emb_dim"),
         "domino_gru_hidden_dim": raw.get("gru_hidden_dim"),
+        "dspine_config": raw.get("dspine_config"),
     }
 
 
@@ -1600,6 +1653,22 @@ def _workload(
             "teacher_feature": "last_hidden_states",
             "frozen_parts": ["target_lm_head"],
         }
+    elif family == "dspine":
+        objective = {
+            "family": "dspine",
+            "loss": "dspine_backbone_refinement_alignment",
+            "block_size": _select(config, "training.dflash_block_size"),
+            "num_anchors": _select(config, "training.dflash_num_anchors"),
+            "num_target_layers": _select(config, "training.dflash_num_target_layers"),
+            "loss_objective": _select(config, "training.dflash_loss_objective"),
+            "loss_decay_gamma": _select(config, "training.dflash_loss_decay_gamma"),
+            "ce_loss_alpha": 1.0,
+            "l1_loss_alpha": 0.0,
+            "prediction_start": 1,
+            "teacher_feature": "last_hidden_states",
+            "frozen_parts": ["target_lm_head"],
+            "dspine": dict(draft.get("dspine_config") or {}),
+        }
     elif family == "dspark":
         objective = {
             "family": family,
@@ -1650,7 +1719,7 @@ def _workload(
         objective["frozen_parts"] = (["draft_body", "embedding", "lm_head"]
                                      if draft["eagle4"]["stage"] == "candidate_head" else
                                      ["embedding", "candidate_head"] + (["lm_head"] if _select(config, "model.freeze_lm_head", False) else []))
-    if family in {"dspark", "dflash", "dflash2", "domino", "jetspec"}:
+    if family in {"dspark", "dflash", "dflash2", "domino", "dspine", "jetspec"}:
         objective["anchor_sampling_scope"] = anchor_scope
     if draft.get("mtp_conditioning"):
         from aspec.config.mtp_conditioning import mtp_conditioning_semantics
@@ -2299,7 +2368,7 @@ def compile_execution_plan(
         or draft["attention"]["csa"] is not None
         or draft["attention"]["qsa"] is not None
         or draft["attention"].get("dsa") is not None
-        or draft["family"] in {"domino", "jetspec"}
+        or draft["family"] in {"domino", "dspine", "jetspec"}
     )
     direct_target_output = bool(
         _select(config, "inference.target_prefill_memory_optimized", False)
