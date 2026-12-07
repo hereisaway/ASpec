@@ -2,8 +2,9 @@
 
 DSpine adds adjacent-token injection, persistent transfer codes and candidate
 refinement on the retained DFlash block backbone. ASpec now supports the
-model/objective, Plan compilation, the trainer and exact resume. Recipes,
-native export, proposal consumers and serving acceptance remain follow-ups.
+model/objective, Plan compilation, the trainer, exact resume, a catalog recipe
+and held-out observations. Native export, proposal consumers and serving
+acceptance remain follow-ups.
 
 ## References
 
@@ -45,12 +46,54 @@ SDPA/FA4/cuDNN training and whole-model compile fail closed at Plan time.
 - `DSpineTrainer` reuses the DFlash optimizer/checkpoint path and adds the
   accumulation-window replay described below.
 
+## Recipe and held-out observations
+
+The catalog recipe is `configs/recipes/dspine_qwen3_8b.yaml` (Qwen3-8B Target,
+one Target GPU plus two Draft GPUs, 4K, FlexAttention, CP1, no packing,
+`inference.store_last_hidden_states=true`). `aspec recipes plan dspine` compiles
+it before backend startup. The smaller
+`configs/examples/dspine_qwen3_8b_4k_tcp.yaml` remains a supplementary smoke
+example.
+
+Held-out evaluation reuses the same forward and sampled anchors and reports:
+
+- `eval/dspine/backbone_ce`, `eval/dspine/backbone_l1`,
+  `eval/dspine/refinement_ce`, `eval/dspine/refinement_l1`,
+  `eval/dspine/refinement_loss`, `eval/dspine/alignment_loss` and
+  `eval/dspine/alignment_ce`;
+- `eval/dspine/backbone_acc` and `eval/dspine/refinement_acc`, so the backbone
+  argmax and the refined shortlist argmax can be compared on the same rows;
+- the usual per-position backbone `eval/ploss_i` / `eval/acc_i` and
+  `eval/simulated_acc_len`;
+- `eval/dspine/replacement_probability`, which records the schedule actually
+  used for the eval step.
+
+Component pairs are pooled by numerator and eligible denominator across the
+evaluation set and the data-parallel group before one division. This keeps a
+sparsely supervised microbatch from counting as much as a dense one.
+
+## One-step parity and short loss curves
+
+`tools/validation/dspine_one_step_parity.py` is an opt-in validation scaffold.
+`prepare` writes a deterministic tiny fixture; `run` executes one fixed-anchor
+forward/backward pass and records the loss, component values, per-position
+observations, logits statistics and gradient norms. `compare` checks a second
+report against a reference (for example from SpecForge) with explicit
+tolerances and fails closed on a different fixture digest.
+
+For a bounded comparison, use the same starting weights, tokenized samples,
+Target features, explicit anchors, `block_size`, decay weighting, attention
+backend and `accumulation=1`. Turn shuffle off and set
+`dataset.length_group_size=1` so both sides consume rows in the same order. Then
+compare the one-step components and logits before running a short loss curve with
+the same `total_steps`, warmup and replacement schedule. Repeat the protocol with
+`accumulation>1` to check the window replay separately.
+
 ## Training and exact resume
 
-The example config is `configs/examples/dspine_qwen3_8b_4k_tcp.yaml` with
-`aspec/config/dspine_qwen3_8b_draft_config.json`. Plan records the DSpine
-objective, the full `dspine_config` block and the Target feature contract before
-backend startup.
+The recipe above uses `aspec/config/dspine_qwen3_8b_draft_config.json`. Plan
+records the DSpine objective, the full `dspine_config` block and the Target
+feature contract before backend startup.
 
 The objective follows SpecForge #1038:
 
@@ -71,17 +114,31 @@ topology and the RNG state; changing any of those fields requires
 
 ## Validation and limits
 
-`tests/cpu/test_dspine.py` covers the model/loss contracts and
-`tests/cpu/test_dspine_integration.py` covers registration, Plan fail-closed,
-trainer dispatch, the window replay (shared coefficient and RNG restoration) and
-exact-resume topology.
+`tests/cpu/test_dspine.py` covers the model/loss contracts and the held-out
+accuracy components; `tests/cpu/test_dspine_integration.py` covers registration,
+Plan fail-closed, trainer dispatch, the window replay (shared coefficient and RNG
+restoration), held-out component reduction and exact-resume topology;
+`tests/cpu/test_dspine_validation.py` covers the fixed-anchor one-step report and
+comparison helpers.
 
 A tiny two-layer CUDA bf16 FlexAttention smoke exercises the trainer replay path:
 the prepass pools a finite alignment coefficient, the replay produces finite
 gradients on all trainable parameters, and the RNG state is unchanged across the
-prepass/replay boundary. This is a functional smoke, not convergence, throughput,
-SpecForge parity or decoding acceptance.
+prepass/replay boundary. A fixed-anchor one-step report on the same backend is
+deterministic across repeated runs (`loss=81.4259`, 33 finite gradient norms).
+
+A bounded 8-step Qwen3-8B recipe run (one Target and one Draft GPU, 900 train /
+100 held-out conversation samples, accumulation 2, `max_seq_length=1024`,
+shuffle and length grouping disabled, `num_proc=1`) recorded backbone,
+refinement and alignment observations at steps 4 and 8. A separate 4-step
+segment followed by an exact resume to step 8 reproduced the uninterrupted
+steps 5–8 losses bit-for-bit (`3934.951172`, `4017.343262`, `2830.446533`,
+`2317.530273`) and the step-8 held-out summary (`loss=2164.8999`,
+`backbone_ce=12.1870`, `refinement_ce=3.0317`, `alignment=0.9027`,
+`backbone_acc=refinement_acc=0.0346`, `sim_acc_len=0.06`). This is
+integration/recovery evidence on synthetic data, not convergence, throughput or
+acceptance.
 
 The published DSpine checkpoint layout uses a `dflash_config` code bridge and a
-serving-specific candidate sampler. A runnable recipe, native export, proposal
-consumer/acceptance and a bounded SpecForge comparison are follow-up work.
+serving-specific candidate sampler. Native export, proposal consumer/acceptance
+and a bounded SpecForge comparison remain follow-up work.

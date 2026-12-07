@@ -92,6 +92,10 @@ def test_forward_initializes_transfer_space_and_backpropagates():
     assert model.draft_model.transfer_codes.shape == (32, 8)
     assert "dspine/backbone_ce" in components
     assert "dspine/loss" in components
+    for key in ("dspine/backbone_acc", "dspine/refinement_acc"):
+        numerator, denominator = components[key]
+        assert denominator > 0
+        assert 0 <= float(numerator / denominator) <= 1
     assert terms[1] > 0
 
     loss.backward()

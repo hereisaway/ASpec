@@ -22,6 +22,7 @@ from aspec.training.data_fetcher import (
     _take_p2p_receive_leases,
 )
 from aspec.training.dflash_trainer import DFlashTrainer
+from aspec.utils.logging import logger
 
 
 class DSpineTrainer(DFlashTrainer):
@@ -38,6 +39,8 @@ class DSpineTrainer(DFlashTrainer):
         "dspine/refinement_loss",
         "dspine/refinement_ce_mean",
         "dspine/refinement_l1_mean",
+        "dspine/backbone_acc",
+        "dspine/refinement_acc",
         "dspine/alignment_loss",
         "dspine/alignment_ce",
         "dspine/replacement_probability",
@@ -305,8 +308,22 @@ class DSpineTrainer(DFlashTrainer):
     def _aggregate_eval_metrics(self, all_step_metrics):
         metrics = super()._aggregate_eval_metrics(all_step_metrics)
         objective = metrics.get("eval/dspine/loss")
-        if objective is not None:
-            metrics["eval/avg_loss"] = objective
+        if objective is None:
+            return metrics
+        metrics["eval/avg_loss"] = objective
+        if not dist.is_initialized() or dist.get_rank() == 0:
+            logger.info(
+                "dspine eval: loss=%.4f backbone_ce=%.4f refinement_ce=%.4f "
+                "alignment=%.4f backbone_acc=%.4f refinement_acc=%.4f "
+                "sim_acc_len=%.2f",
+                objective,
+                metrics.get("eval/dspine/backbone_ce", 0.0),
+                metrics.get("eval/dspine/refinement_ce", 0.0),
+                metrics.get("eval/dspine/alignment_loss", 0.0),
+                metrics.get("eval/dspine/backbone_acc", 0.0),
+                metrics.get("eval/dspine/refinement_acc", 0.0),
+                metrics.get("eval/simulated_acc_len", 0.0),
+            )
         return metrics
 
     def _train_step(self, batch, accumulation_steps, step, batch_idx, num_batches):
