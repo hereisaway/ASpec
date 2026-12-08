@@ -343,6 +343,36 @@ def test_dspine_acceptance_marks_native_export_pending(tmp_path, monkeypatch):
     export.assert_not_called()
 
 
+def test_native_export_status_reflects_roundtrip_outcome(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    import pytest
+
+    from aspec.commands import recipes as command_module
+
+    entry = dict(recipes.catalog()["dspark"])
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setattr(command_module, "execute", lambda *_a, **_k: None)
+    monkeypatch.setattr(command_module, "audit_run", lambda *_a, **_k: [""])
+
+    export = Mock()
+    monkeypatch.setattr(command_module, "export_asset", export)
+    output = tmp_path / "passed"
+    command_module.run_acceptance("dspark", entry, output, 8, inputs={})
+    assert json.loads((output / "acceptance.json").read_text())["native_export"]["status"] == "passed"
+    export.assert_called_once()
+
+    export = Mock(side_effect=RuntimeError("strict load failed"))
+    monkeypatch.setattr(command_module, "export_asset", export)
+    output = tmp_path / "failed"
+    with pytest.raises(RuntimeError, match="strict load failed"):
+        command_module.run_acceptance("dspark", entry, output, 8, inputs={})
+    result = json.loads((output / "acceptance.json").read_text())
+    assert result["status"] == "failed"
+    assert result["native_export"]["status"] == "failed"
+    assert "strict load failed" in result["native_export"]["error"]
+
+
 @pytest.mark.parametrize("action", ["fail", "slow"])
 def test_fault_cli_dispatches_selected_action(action, tmp_path, monkeypatch):
     import sys

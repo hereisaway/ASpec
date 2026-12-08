@@ -322,7 +322,7 @@ def run_acceptance(recipe, entry, output, steps, *, inputs, prepared_config=None
         "launcher_environment": {key: os.environ.get(key) for key in entry.get("environment", {})},
         "stages": [],
         "native_export": {
-            "status": "pending" if native_export_pending else "passed",
+            "status": "pending",
         },
         "additional_gates": [
             "held-out quality",
@@ -464,6 +464,7 @@ def run_acceptance(recipe, entry, output, steps, *, inputs, prepared_config=None
                         log_prefix=(stage / (f"asset-{child}" if child else "asset"))
                         if prepared_config is not None else None,
                     )
+                result["native_export"]["status"] = "passed"
             result["stages"].append({"config": config, "status": "passed"})
         if memory_monitor is not None:
             stop_memory_monitor(memory_monitor, memory_stream)
@@ -475,6 +476,9 @@ def run_acceptance(recipe, entry, output, steps, *, inputs, prepared_config=None
     except BaseException as error:
         result["status"] = "failed"
         result["error"] = str(error)
+        if result["native_export"]["status"] == "pending" and not native_export_pending:
+            result["native_export"]["status"] = "failed"
+            result["native_export"]["error"] = str(error)
         raise
     finally:
         if memory_monitor is not None:

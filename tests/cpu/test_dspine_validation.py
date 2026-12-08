@@ -11,6 +11,7 @@ import torch
 from tools.validation.dspine_one_step_parity import (
     SCHEMA,
     _assert_finite,
+    _sha256_bytes,
     build_fixture,
     compare_reports,
     load_fixture,
@@ -18,6 +19,17 @@ from tools.validation.dspine_one_step_parity import (
     run_fixture,
     save_fixture,
 )
+
+
+def test_sha256_bytes_accepts_non_byte_native_dtypes():
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        tensor = torch.arange(8, dtype=torch.float32).to(dtype)
+        digest = _sha256_bytes(tensor)
+        assert isinstance(digest, str) and len(digest) == 64
+        assert digest == _sha256_bytes(tensor.clone())
+        assert digest != _sha256_bytes(tensor.reshape(2, 4))
+        if dtype != torch.float32:
+            assert digest != _sha256_bytes(tensor.float())
 
 
 def test_prepare_run_and_compare_are_deterministic(tmp_path):
@@ -154,6 +166,29 @@ def _valid_report() -> dict:
                    "std": 1.0, "abs_sum": 1.0},
         "gradients": {},
     }
+
+
+def test_compare_requires_exact_shape_and_tolerates_measurements():
+    reference = _valid_report()
+    changed_shape = json.loads(json.dumps(reference))
+    changed_shape["logits"]["shape"] = [1025]
+    result = compare_reports(reference, changed_shape)
+    assert not result["ok"]
+    assert any("logits.shape" in mismatch for mismatch in result["mismatches"])
+
+    gradient_shape = json.loads(json.dumps(reference))
+    gradient_shape["gradients"] = {
+        "p": {"shape": [1], "norm": 1.0, "mean": 0.0, "abs_sum": 1.0}
+    }
+    changed_gradient_shape = json.loads(json.dumps(gradient_shape))
+    changed_gradient_shape["gradients"]["p"]["shape"] = [2]
+    result = compare_reports(gradient_shape, changed_gradient_shape)
+    assert not result["ok"]
+    assert any("gradients.p.shape" in mismatch for mismatch in result["mismatches"])
+
+    near = json.loads(json.dumps(reference))
+    near["logits"]["mean"] += 1e-5
+    assert compare_reports(reference, near)["ok"]
 
 
 def test_compare_succeeds_for_valid_reports_with_and_without_backward():

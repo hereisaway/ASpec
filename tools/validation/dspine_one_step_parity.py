@@ -45,10 +45,10 @@ _REQUIRED_GRADIENT_FIELDS = ("shape", "norm", "mean", "abs_sum")
 
 
 def _sha256_bytes(tensor: torch.Tensor) -> str:
-    value = tensor.detach()
+    value = tensor.detach().cpu().contiguous().view(torch.uint8)
     digest = hashlib.sha256()
-    digest.update(f"{tuple(value.shape)}|{value.dtype}".encode())
-    digest.update(value.cpu().contiguous().numpy().tobytes())
+    digest.update(f"{tuple(tensor.shape)}|{tensor.dtype}".encode())
+    digest.update(value.numpy().tobytes())
     return digest.hexdigest()
 
 
@@ -374,6 +374,10 @@ def _compare_value(name: str, reference, actual, *, rtol: float, atol: float) ->
             return [f"{name}: reference={reference!r} actual={actual!r}"]
         return []
     if isinstance(reference, list) and isinstance(actual, list):
+        if name == "shape" or name.endswith(".shape"):
+            if reference != actual:
+                return [f"{name}: reference={reference!r} actual={actual!r}"]
+            return []
         if len(reference) != len(actual):
             return [f"{name}: length {len(reference)} vs {len(actual)}"]
         mismatches = []
