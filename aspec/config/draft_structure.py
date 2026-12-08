@@ -42,6 +42,11 @@ def resolve_draft_structure(raw: Mapping) -> dict:
                     raise ValueError(f"Native MoE MTP {key} must be a positive integer")
             if values["num_experts_per_tok"] > values["num_experts"]:
                 raise ValueError("Native MoE MTP top-k exceeds its routed expert count")
+            if any(raw.get(key) or native.get(key) for key in (
+                "router_z_loss_coef", "moe_router_bias_update_rate", "bias_zero_mean_update",
+                "expert_swiglu_limit_list", "share_expert_swiglu_limit_list",
+            )):
+                raise ValueError("Native MoE MTP does not implement router training settings")
             return {"ffn_type": "native_mtp_moe", **values}
     ffn_type = raw.get("ffn_type", "dense")
     if ffn_type not in {"dense", "qwen3_moe", "ling_moe"}:

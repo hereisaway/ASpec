@@ -237,6 +237,20 @@ def test_native_moe_structure_describes_routed_and_shared_experts():
         resolve_draft_structure(bad)
 
 
+def test_native_moe_structure_rejects_unapplied_router_training_settings():
+    raw = json.loads((ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json").read_text())
+    for key in ("router_z_loss_coef", "moe_router_bias_update_rate", "bias_zero_mean_update",
+                "expert_swiglu_limit_list", "share_expert_swiglu_limit_list"):
+        for scope in ("top", "native"):
+            bad = copy.deepcopy(raw)
+            if scope == "top":
+                bad[key] = 0.5
+            else:
+                bad["native_config"][key] = 0.5
+            with pytest.raises(ValueError, match="router training settings"):
+                resolve_draft_structure(bad)
+
+
 def test_native_moe_plan_accepts_the_structure(tmp_path, monkeypatch):
     native = json.loads(
         (ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json").read_text()
@@ -264,6 +278,34 @@ def test_native_moe_plan_accepts_the_structure(tmp_path, monkeypatch):
         "moe_intermediate_size": 512,
         "shared_expert_intermediate_size": 512,
     }
+
+
+def test_native_moe_plan_rejects_unapplied_router_training_settings(tmp_path, monkeypatch):
+    from aspec.planning import PlanCompileError
+
+    native = json.loads(
+        (ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json").read_text()
+    )["native_config"]
+    native["router_z_loss_coef"] = 0.5
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.json").write_text(json.dumps({
+        "model_type": "qwen3_5_moe",
+        "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+        "text_config": native,
+    }))
+    draft_path = tmp_path / "draft.json"
+    draft_path.write_text(json.dumps({
+        "architectures": ["NativeMTPDraftModel"], "native_config": native,
+    }))
+    monkeypatch.setenv("ASPEC_TARGET_MODEL", str(target))
+    config = load_config(str(ROOT / "configs/recipes/qwen3_5_9b_mtp.yaml"),
+                         save_snapshot=False)
+    config.model.target_model_path = str(target)
+    config.model.draft_model_config = str(draft_path)
+    config.mooncake.hidden_dim = 2048
+    with pytest.raises(PlanCompileError, match="router training settings"):
+        compile_execution_plan(config)
 
 
 def test_native_moe_initialize_native_weights_roundtrip(tmp_path):

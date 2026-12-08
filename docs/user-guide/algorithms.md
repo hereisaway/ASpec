@@ -164,9 +164,12 @@ for the native Qwen3.5-MoE predictor in Qwen3.6-35B-A3B, including its routed an
 Final post-norm feature at position `t` plus token `t+1` predicts token `t+2`; later rollout depths
 reuse normalized predictor state. Neither is an independently randomized EAGLE model.
 
-Use the normal CLI and [recovery workflow](training.md). SDPA is CP1; the FA4 packed path can use CP
-with sufficient Draft GPUs and compatible geometry. Dense export/stitch preserves the shared Target
-bindings; MoE export/stitch remains a follow-up:
+Use the normal CLI and [recovery workflow](training.md). The Dense predictor supports SDPA at CP1
+and an independently validated FA4 packed path with CP when there are enough Draft GPUs and the
+geometry is compatible. The Qwen3.6 MoE recipe is SDPA CP1 only: FA4 backward with this
+predictor's `head_dim=256` fails on SM100 with the pinned flash-attn-4, and planning rejects that
+combination. Dense export/stitch preserves the shared Target bindings; MoE export/stitch remains
+a follow-up:
 
 ```bash
 python -m tools.convert_to_hf --input-dir /path/to/complete/iter_checkpoint \
