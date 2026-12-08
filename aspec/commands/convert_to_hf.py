@@ -230,6 +230,21 @@ def _serving_config(raw_config: dict) -> dict:
 
     if raw_config.get("architectures") == ["NativeMTPDraftModel"]:
         native = json.loads(json.dumps(raw_config["native_config"]))
+        if native.get("model_type") == "qwen3_5_moe_text":
+            # SGLang's Qwen3_5ForCausalLMMTP is multimodal-aware and reads its
+            # RoPE/config from hf_text_config. A flat MoE config makes SGLang
+            # synthesize an empty text_config (rope_scaling={}), so export the
+            # same VLM wrapper shape as the Target. The wrapper's top-level
+            # model_type is the loader-facing qwen3_5_moe that
+            # is_qwen3_5_mtp_draft dispatches on, while the inner text config
+            # keeps qwen3_5_moe_text, which the Qwen3.5 MoE decoder layer needs.
+            native["architectures"] = ["Qwen3_5ForCausalLMMTP"]
+            native["mtp_num_hidden_layers"] = 1
+            return {
+                "model_type": "qwen3_5_moe",
+                "architectures": ["Qwen3_5ForCausalLMMTP"],
+                "text_config": native,
+            }
         native["architectures"] = ["Qwen3_5ForCausalLMMTP"]
         native["mtp_num_hidden_layers"] = 1
         return native

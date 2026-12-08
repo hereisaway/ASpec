@@ -42,13 +42,30 @@ def stitch_native_mtp(*, target, draft, output):
     raw = json.loads((target / "config.json").read_text())
     text = raw.get("text_config", raw)
     exported = json.loads((draft / "config.json").read_text())
-    if text.get("model_type") != "qwen3_5_text" or any(
-        text.get(key) != exported.get(key) for key in (
-            "hidden_size", "vocab_size", "num_hidden_layers", "intermediate_size",
-            "num_attention_heads", "num_key_value_heads", "head_dim", "rms_norm_eps",
-            "rope_parameters", "attention_bias", "tie_word_embeddings",
+    # The Target text config keeps the checkpoint's *_text model_type, while the
+    # serving export uses the loader-facing type SGLang dispatches on. Map the
+    # two explicitly instead of assuming they are equal.
+    expected_export_type = {
+        "qwen3_5_text": "qwen3_5_text",
+        "qwen3_5_moe_text": "qwen3_5_moe",
+    }.get(text.get("model_type"))
+    if expected_export_type is None or exported.get("model_type") != expected_export_type:
+        raise ValueError("MTP export semantics disagree with the native verifier")
+    # The MoE export uses a VLM wrapper so SGLang resolves a real text config;
+    # dense exports remain flat. Compare semantic fields against the inner text
+    # config when present.
+    exported_text = exported.get("text_config", exported)
+    compared_fields = (
+        "hidden_size", "vocab_size", "num_hidden_layers", "intermediate_size",
+        "num_attention_heads", "num_key_value_heads", "head_dim", "rms_norm_eps",
+        "rope_parameters", "attention_bias", "tie_word_embeddings",
+    )
+    if text.get("model_type") == "qwen3_5_moe_text":
+        compared_fields += (
+            "num_experts", "num_experts_per_tok", "moe_intermediate_size",
+            "shared_expert_intermediate_size",
         )
-    ):
+    if any(text.get(key) != exported_text.get(key) for key in compared_fields):
         raise ValueError("MTP export semantics disagree with the native verifier")
     weights = load_file(str(draft / "model.safetensors"))
     embedding_key = "model.language_model.embed_tokens.weight" if "text_config" in raw else "model.embed_tokens.weight"
