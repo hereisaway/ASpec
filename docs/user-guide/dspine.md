@@ -62,7 +62,10 @@ Held-out evaluation reuses the same forward and sampled anchors and reports:
   `eval/dspine/refinement_loss`, `eval/dspine/alignment_loss` and
   `eval/dspine/alignment_ce`;
 - `eval/dspine/backbone_acc` and `eval/dspine/refinement_acc`, so the backbone
-  argmax and the refined shortlist argmax can be compared on the same rows;
+  argmax and the refined shortlist argmax can be compared on the same rows.
+  Refinement scores the draft's own top-k shortlist using the ground-truth
+  predecessor token, so refinement accuracy measures the corrected ranking of
+  proposals the draft already generated;
 - the usual per-position backbone `eval/ploss_i` / `eval/acc_i` and
   `eval/simulated_acc_len`;
 - `eval/dspine/replacement_probability`, which records the scheduled training

@@ -118,6 +118,59 @@ def test_held_out_accuracy_uses_unclamped_support():
         assert float(numerator) == 0.0
 
 
+def test_backbone_wrong_but_refinement_right_on_same_row(monkeypatch):
+    import torch.nn.functional as F
+
+    import aspec.models.dspine as dspine_module
+
+    model = make_model()
+    inputs = make_inputs(seed=7)
+    anchor = 2
+    inputs["loss_mask"] = torch.ones_like(inputs["loss_mask"])
+    inputs["loss_mask"][0, anchor + 2:] = 0.0
+    anchors = torch.tensor([[anchor, 0]])
+    keep = torch.tensor([[True, False]])
+
+    model.draft_model.initialize_transfer_space(inputs["lm_head_weight"])
+    head = F.normalize(inputs["lm_head_weight"], dim=-1)
+    inputs["lm_head_weight"] = head
+
+    wrong = 3
+    correct = int(inputs["input_ids"][0, anchor + 1])
+    candidates_pool = [token for token in range(head.shape[0]) if token != wrong]
+    others = [token for token in candidates_pool if token != correct][:2]
+    ranking = [wrong, correct, *others]
+
+    original_linear = dspine_module.F.linear
+    calls = {"count": 0}
+
+    def fake_linear(x, weight, bias=None):
+        if weight is head:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                logits = torch.zeros(*x.shape[:-1], head.shape[0], dtype=x.dtype, device=x.device)
+                for rank, token in enumerate(ranking):
+                    logits[..., token] = float(head.shape[0] - rank)
+                return logits
+        return original_linear(x, weight, bias)
+
+    monkeypatch.setattr(dspine_module.F, "linear", fake_linear)
+    monkeypatch.setattr(
+        model.draft_model, "refine",
+        lambda hidden, predecessors: head[correct].expand_as(hidden).clone(),
+    )
+
+    *_, components, _ = model(
+        **inputs, injected_anchors=anchors, injected_keep_mask=keep,
+        global_step=0, total_steps=1,
+    )
+    backbone_num, backbone_den = components["dspine/backbone_acc"]
+    refined_num, refined_den = components["dspine/refinement_acc"]
+    assert int(backbone_den) == int(refined_den) == 1
+    assert float(backbone_num / backbone_den) == 0.0
+    assert float(refined_num / refined_den) == 1.0
+
+
 def test_transfer_space_codes_are_normalized_and_readouts_use_pca():
     model = make_model()
     head = torch.randn(32, 16)

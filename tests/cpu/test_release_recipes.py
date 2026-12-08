@@ -322,6 +322,27 @@ def test_long_capacity_samples_target_and_draft_allocations(tmp_path, monkeypatc
     assert set(selected.split(",")) == set(map(str, range(8)))
 
 
+def test_dspine_acceptance_marks_native_export_pending(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from aspec.commands import recipes as command_module
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setattr(command_module, "execute", lambda *_a, **_k: None)
+    monkeypatch.setattr(command_module, "audit_run", lambda *_a, **_k: [""])
+    export = Mock()
+    monkeypatch.setattr(command_module, "export_asset", export)
+    output = tmp_path / "dspine-accept"
+    command_module.run_acceptance(
+        "dspine", recipes.catalog()["dspine"], output, 8, inputs={}
+    )
+    result = json.loads((output / "acceptance.json").read_text())
+    assert result["status"] == "passed"
+    assert result["native_export"]["status"] == "pending"
+    assert "follow-up" in result["native_export"]["reason"]
+    export.assert_not_called()
+
+
 @pytest.mark.parametrize("action", ["fail", "slow"])
 def test_fault_cli_dispatches_selected_action(action, tmp_path, monkeypatch):
     import sys

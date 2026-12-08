@@ -28,10 +28,28 @@ import torch.nn.functional as F
 
 SCHEMA = "aspec.dspine-one-step-parity/v1"
 
+_REQUIRED_REPORT_FIELDS = (
+    "schema_version",
+    "fixture_sha256",
+    "loss",
+    "accuracy",
+    "components",
+    "loss_per_position",
+    "acc_per_position",
+    "count_per_position",
+    "logits",
+    "gradients",
+)
+_REQUIRED_TENSOR_FIELDS = ("shape", "dtype", "mean", "std", "abs_sum")
+_REQUIRED_GRADIENT_FIELDS = ("shape", "norm", "mean", "abs_sum")
+
 
 def _sha256_bytes(tensor: torch.Tensor) -> str:
-    value = tensor.detach().float().cpu().contiguous().numpy().tobytes()
-    return hashlib.sha256(value).hexdigest()
+    value = tensor.detach()
+    digest = hashlib.sha256()
+    digest.update(f"{tuple(value.shape)}|{value.dtype}".encode())
+    digest.update(value.cpu().contiguous().numpy().tobytes())
+    return digest.hexdigest()
 
 
 def tensor_summary(tensor: torch.Tensor, *, digest: bool = False) -> dict:
@@ -44,7 +62,7 @@ def tensor_summary(tensor: torch.Tensor, *, digest: bool = False) -> dict:
         "abs_sum": float(value.abs().sum()) if value.numel() else 0.0,
     }
     if digest:
-        summary["sha256"] = _sha256_bytes(value)
+        summary["sha256"] = _sha256_bytes(tensor)
     return summary
 
 
@@ -117,6 +135,8 @@ def build_fixture(seed: int = 0) -> dict:
         "keep": torch.tensor([[True, True, True]]),
         "global_step": 0,
         "total_steps": 1,
+        "loss_decay_gamma": 7.0,
+        "mode": "eval",
         "attention_backend": "sdpa",
     }
 
@@ -128,7 +148,7 @@ def save_fixture(fixture: dict, path: str | Path) -> None:
 
 
 def load_fixture(path: str | Path) -> dict:
-    fixture = torch.load(path, map_location="cpu", weights_only=False)
+    fixture = torch.load(path, map_location="cpu", weights_only=True)
     if fixture.get("schema_version") != SCHEMA:
         raise ValueError("not a DSpine one-step parity fixture")
     return fixture
@@ -137,6 +157,10 @@ def load_fixture(path: str | Path) -> dict:
 def _fixture_digest(fixture: dict) -> str:
     digest = hashlib.sha256()
     digest.update(json.dumps(fixture["config"], sort_keys=True).encode())
+    digest.update(json.dumps({
+        key: fixture.get(key)
+        for key in ("global_step", "total_steps", "loss_decay_gamma", "mode")
+    }, sort_keys=True).encode())
     for name in sorted(fixture["state"]):
         digest.update(name.encode())
         digest.update(_sha256_bytes(fixture["state"][name]).encode())
@@ -164,10 +188,14 @@ def _build_model(
         draft,
         block_size=config.block_size,
         num_anchors=int(fixture["anchors"].shape[1]),
+        loss_decay_gamma=float(fixture.get("loss_decay_gamma", 7.0)),
         attention_backend=attention_backend,
     )
     model.load_state_dict(fixture["state"], strict=True)
-    return model.to(device=device, dtype=dtype).eval()
+    mode = fixture.get("mode", "eval")
+    if mode not in {"train", "eval"}:
+        raise ValueError(f"unsupported fixture mode: {mode!r}")
+    return model.to(device=device, dtype=dtype).train(mode == "train")
 
 
 def run_fixture(
@@ -180,6 +208,16 @@ def run_fixture(
     attention_backend: str | None = None,
 ) -> dict:
     device = torch.device(device)
+    mode = fixture.get("mode", "eval")
+    if mode not in {"train", "eval"}:
+        raise ValueError(f"unsupported fixture mode: {mode!r}")
+    if mode == "train" and float(
+        fixture["config"].get("dspine_config", {}).get("replacement_probability", 0.0)
+    ) > 0:
+        raise ValueError(
+            "the parity scaffold only supports replacement-off comparisons; "
+            "set replacement_probability=0 or use mode=eval"
+        )
     if attention_backend is None:
         attention_backend = fixture.get("attention_backend", "sdpa")
     model = _build_model(fixture, device, dtype, attention_backend)
@@ -227,6 +265,8 @@ def run_fixture(
     report = {
         "schema_version": SCHEMA,
         "fixture_sha256": _fixture_digest(fixture),
+        "fixture_mode": str(fixture.get("mode", "eval")),
+        "loss_decay_gamma": float(fixture.get("loss_decay_gamma", 7.0)),
         "device": str(device),
         "dtype": str(dtype).replace("torch.", ""),
         "attention_backend": attention_backend,
@@ -253,13 +293,104 @@ def run_fixture(
     return report
 
 
+def _is_number(value) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _validate_summary(summary, path: str, fields, optional=()) -> list[str]:
+    problems = []
+    if not isinstance(summary, dict):
+        return [f"{path}: expected an object"]
+    for field in fields:
+        if field not in summary:
+            problems.append(f"{path}: missing required field {field!r}")
+            continue
+        value = summary[field]
+        if field == "shape":
+            valid = isinstance(value, list) and all(
+                isinstance(item, int) and not isinstance(item, bool) for item in value
+            )
+            if not valid:
+                problems.append(f"{path}.{field}: expected a list of integers")
+        elif field in ("dtype", "sha256"):
+            if not isinstance(value, str):
+                problems.append(f"{path}.{field}: expected a string")
+        elif not _is_number(value):
+            problems.append(f"{path}.{field}: expected a finite number")
+    for field in optional:
+        if field in summary and not isinstance(summary[field], str):
+            problems.append(f"{path}.{field}: expected a string")
+    return problems
+
+
+def _validate_report(report, name: str) -> list[str]:
+    if not isinstance(report, dict) or not report:
+        return [f"{name}: report is empty or not an object"]
+    problems = []
+    for field in _REQUIRED_REPORT_FIELDS:
+        if field not in report:
+            problems.append(f"{name}: missing required field {field!r}")
+    if problems:
+        return problems
+    if report["schema_version"] != SCHEMA:
+        problems.append(f"{name}: unexpected schema_version {report['schema_version']!r}")
+    if not isinstance(report["fixture_sha256"], str):
+        problems.append(f"{name}.fixture_sha256: expected a string")
+    for field in ("loss", "accuracy"):
+        if not _is_number(report[field]):
+            problems.append(f"{name}.{field}: expected a finite number")
+    components = report["components"]
+    if not isinstance(components, dict):
+        problems.append(f"{name}.components: expected an object")
+    else:
+        for key, value in components.items():
+            if not _is_number(value):
+                problems.append(f"{name}.components.{key}: expected a finite number")
+    for field in ("loss_per_position", "acc_per_position", "count_per_position"):
+        value = report[field]
+        if not isinstance(value, list) or not all(_is_number(item) for item in value):
+            problems.append(f"{name}.{field}: expected a list of finite numbers")
+    problems.extend(_validate_summary(
+        report["logits"], f"{name}.logits", _REQUIRED_TENSOR_FIELDS, optional=("sha256",)
+    ))
+    gradients = report["gradients"]
+    if not isinstance(gradients, dict):
+        problems.append(f"{name}.gradients: expected an object")
+    else:
+        for parameter, entry in gradients.items():
+            problems.extend(_validate_summary(
+                entry, f"{name}.gradients.{parameter}", _REQUIRED_GRADIENT_FIELDS
+            ))
+    return problems
+
+
 def _compare_value(name: str, reference, actual, *, rtol: float, atol: float) -> list[str]:
     if isinstance(reference, (int, float)) and isinstance(actual, (int, float)):
         if not math.isclose(float(reference), float(actual), rel_tol=rtol, abs_tol=atol):
             return [f"{name}: reference={reference!r} actual={actual!r}"]
         return []
+    if isinstance(reference, list) and isinstance(actual, list):
+        if len(reference) != len(actual):
+            return [f"{name}: length {len(reference)} vs {len(actual)}"]
+        mismatches = []
+        for index, (ref_value, got_value) in enumerate(zip(reference, actual)):
+            mismatches.extend(
+                _compare_value(f"{name}[{index}]", ref_value, got_value, rtol=rtol, atol=atol)
+            )
+        return mismatches
     if isinstance(reference, dict) and isinstance(actual, dict):
         mismatches = []
+        only_reference = sorted(set(reference) - set(actual))
+        only_actual = sorted(set(actual) - set(reference))
+        if only_reference or only_actual:
+            mismatches.append(
+                f"{name}: keys only in reference={only_reference}, "
+                f"only in actual={only_actual}"
+            )
         for key in sorted(set(reference) & set(actual)):
             mismatches.extend(
                 _compare_value(f"{name}.{key}", reference[key], actual[key], rtol=rtol, atol=atol)
@@ -278,8 +409,15 @@ def compare_reports(
     atol: float = 1e-3,
 ) -> dict:
     mismatches = []
-    if reference.get("schema_version") != actual.get("schema_version"):
-        mismatches.append("schema_version differs")
+    mismatches.extend(_validate_report(reference, "reference"))
+    mismatches.extend(_validate_report(actual, "actual"))
+    if mismatches:
+        return {
+            "ok": False,
+            "rtol": rtol,
+            "atol": atol,
+            "mismatches": mismatches,
+        }
     if reference.get("fixture_sha256") != actual.get("fixture_sha256"):
         mismatches.append("fixture_sha256 differs")
     for key in ("loss", "accuracy"):
@@ -373,6 +511,10 @@ def main(argv: list[str] | None = None) -> int:
         save_fixture(build_fixture(args.seed), args.output)
         return 0
     if args.command == "run":
+        if args.reference:
+            reference_path = Path(args.reference)
+            if reference_path.resolve() == Path(args.output).resolve():
+                raise ValueError("--output and --reference must be different files")
         fixture = load_fixture(args.fixture)
         report = run_fixture(
             fixture,
