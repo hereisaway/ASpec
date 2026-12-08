@@ -88,6 +88,17 @@
     "draft_gpus": 2,
     "native_only_export": true
   },
+  "native-mtp-moe": {
+    "configs": [
+      "configs/recipes/qwen3_6_35b_a3b_mtp.yaml"
+    ],
+    "model": "Qwen3.6-35B-A3B",
+    "nodes": 1,
+    "gpus": 3,
+    "target_gpus": 2,
+    "draft_gpus": 1,
+    "native_only_export": true
+  },
   "ling-tiny": {
     "configs": [
       "configs/recipes/ling3_tiny_dspark.yaml"

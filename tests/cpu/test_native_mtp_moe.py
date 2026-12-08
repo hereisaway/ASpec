@@ -22,11 +22,12 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from aspec.config.draft_structure import resolve_draft_structure
 from aspec.config.train_config import load_config
 from aspec.models.draft import AutoDraftModelConfig, AutoEagle3DraftModel
 from aspec.models.draft.mtp import NativeMTPConfig, NativeMTPDraftModel
 from aspec.models.mtp import MTPModel, mtp_step_weights
-from aspec.planning import PlanCompileError, compile_execution_plan
+from aspec.planning import compile_execution_plan
 
 ROOT = Path(__file__).parents[2]
 
@@ -157,6 +158,55 @@ def test_native_moe_ce_and_gradients_match_explicit_teacher_forcing():
             assert actual.grad is target.grad is None, name
 
 
+def test_native_moe_feature_status_does_not_require_eagle_fields():
+    from types import SimpleNamespace
+
+    from aspec.training.mtp_trainer import MTPTrainer
+
+    trainer = object.__new__(MTPTrainer)
+    trainer.data_fetcher = None
+    trainer.args = SimpleNamespace(mtp_steps=3, gradient_checkpointing=True,
+                                   attention_backend="sdpa",
+                                   draft_context_parallel_size=1)
+    trainer.dp_rank = trainer.cache_rank = trainer.cp_rank = 0
+    status = trainer.get_feature_contract_status()
+    assert status["mtp_steps"] == 3
+    assert status["mtp_gradient_checkpointing"] is True
+
+
+def test_native_moe_feature_status_reports_observed_attention_policy():
+    from types import SimpleNamespace
+
+    from aspec.config.draft_attention import (
+        resolve_draft_attention,
+        resolve_draft_head_layout,
+    )
+    from aspec.training.mtp_trainer import MTPTrainer
+
+    draft = model()
+    raw = draft.config.to_dict()
+    attention = getattr(draft.midlayer, "self_attn", None)
+    assert attention is not None
+    attention.attention_observation = {
+        "qkv_format": "thd", "kernel_backend": "fa4",
+        "backward_strategy": "fa4_fixed_sparse", "backward_observed": True,
+    }
+
+    trainer = object.__new__(MTPTrainer)
+    trainer.data_fetcher = None
+    trainer.draft_model = draft
+    trainer.args = SimpleNamespace(mtp_steps=3, gradient_checkpointing=True,
+                                   attention_backend="sdpa",
+                                   draft_context_parallel_size=1)
+    trainer.dp_rank = trainer.cache_rank = trainer.cp_rank = 0
+    status = trainer.get_feature_contract_status()
+    policy = resolve_draft_attention(raw)
+    policy["head_layout"] = resolve_draft_head_layout(raw)
+    assert status["draft_attention"] == {**policy, "forward_observed": True}
+    assert status["draft_attention"]["head_layout"]["head_dim"] == 8
+    assert "eagle3_target_cache" not in status
+
+
 def test_qwen36_moe_config_builds_the_fused_expert_predictor():
     raw = json.loads((ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json").read_text())
     config = NativeMTPConfig.from_dict(raw)
@@ -171,7 +221,37 @@ def test_qwen36_moe_config_builds_the_fused_expert_predictor():
     assert state["midlayer.mlp.gate.weight"].shape == (256, 2048)
 
 
-def test_native_moe_plan_fails_closed_until_its_structure_is_described(tmp_path, monkeypatch):
+def test_native_moe_structure_describes_routed_and_shared_experts():
+    raw = json.loads((ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json").read_text())
+    structure = resolve_draft_structure(raw)
+    assert structure == {
+        "ffn_type": "native_mtp_moe",
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+    }
+    bad = copy.deepcopy(raw)
+    bad["native_config"]["num_experts_per_tok"] = 999
+    with pytest.raises(ValueError, match="top-k"):
+        resolve_draft_structure(bad)
+
+
+def test_native_moe_structure_rejects_unapplied_router_training_settings():
+    raw = json.loads((ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json").read_text())
+    for key in ("router_z_loss_coef", "moe_router_bias_update_rate", "bias_zero_mean_update",
+                "expert_swiglu_limit_list", "share_expert_swiglu_limit_list"):
+        for scope in ("top", "native"):
+            bad = copy.deepcopy(raw)
+            if scope == "top":
+                bad[key] = 0.5
+            else:
+                bad["native_config"][key] = 0.5
+            with pytest.raises(ValueError, match="router training settings"):
+                resolve_draft_structure(bad)
+
+
+def test_native_moe_plan_accepts_the_structure(tmp_path, monkeypatch):
     native = json.loads(
         (ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json").read_text()
     )["native_config"]
@@ -189,7 +269,42 @@ def test_native_moe_plan_fails_closed_until_its_structure_is_described(tmp_path,
     config.model.draft_model_config = str(
         ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json"
     )
-    with pytest.raises(PlanCompileError, match="Native MoE MTP"):
+    config.mooncake.hidden_dim = 2048
+    plan = compile_execution_plan(config).to_dict()
+    assert plan["workload"]["models"]["draft"]["structure"] == {
+        "ffn_type": "native_mtp_moe",
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+    }
+
+
+def test_native_moe_plan_rejects_unapplied_router_training_settings(tmp_path, monkeypatch):
+    from aspec.planning import PlanCompileError
+
+    native = json.loads(
+        (ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json").read_text()
+    )["native_config"]
+    native["router_z_loss_coef"] = 0.5
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.json").write_text(json.dumps({
+        "model_type": "qwen3_5_moe",
+        "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+        "text_config": native,
+    }))
+    draft_path = tmp_path / "draft.json"
+    draft_path.write_text(json.dumps({
+        "architectures": ["NativeMTPDraftModel"], "native_config": native,
+    }))
+    monkeypatch.setenv("ASPEC_TARGET_MODEL", str(target))
+    config = load_config(str(ROOT / "configs/recipes/qwen3_5_9b_mtp.yaml"),
+                         save_snapshot=False)
+    config.model.target_model_path = str(target)
+    config.model.draft_model_config = str(draft_path)
+    config.mooncake.hidden_dim = 2048
+    with pytest.raises(PlanCompileError, match="router training settings"):
         compile_execution_plan(config)
 
 

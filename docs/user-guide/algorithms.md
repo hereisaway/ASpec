@@ -164,12 +164,18 @@ consumer and does not certify generic SGLang serving.
 
 ## Native Qwen3.5 MTP
 
-`configs/recipes/qwen3_5_9b_mtp.yaml` initializes the actual native predictor and binds frozen embeddings/head
-from the same Target. Final post-norm feature at position `t` plus token `t+1` predicts token `t+2`;
-later rollout depths reuse normalized predictor state. It is not an independently randomized EAGLE model.
+`configs/recipes/qwen3_5_9b_mtp.yaml` initializes the actual native Qwen3.5 Dense predictor and binds
+frozen embeddings/head from the same Target. `configs/recipes/qwen3_6_35b_a3b_mtp.yaml` does the same
+for the native Qwen3.5-MoE predictor in Qwen3.6-35B-A3B, including its routed and shared experts.
+Final post-norm feature at position `t` plus token `t+1` predicts token `t+2`; later rollout depths
+reuse normalized predictor state. Neither is an independently randomized EAGLE model.
 
-Use the normal CLI and [recovery workflow](training.md). SDPA is CP1; the FA4 packed path can use CP
-with sufficient Draft GPUs and compatible geometry. Export/stitch preserves the shared Target bindings:
+Use the normal CLI and [recovery workflow](training.md). The Dense predictor supports SDPA at CP1
+and an independently validated FA4 packed path with CP when there are enough Draft GPUs and the
+geometry is compatible. The Qwen3.6 MoE recipe is SDPA CP1 only: FA4 backward with this
+predictor's `head_dim=256` fails on SM100 with the pinned flash-attn-4, and planning rejects that
+combination. Dense export/stitch preserves the shared Target bindings; MoE export/stitch remains
+a follow-up:
 
 ```bash
 python -m tools.convert_to_hf --input-dir /path/to/complete/iter_checkpoint \

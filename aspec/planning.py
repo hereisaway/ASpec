@@ -303,11 +303,18 @@ def _load_draft_descriptor(config: DictConfig) -> dict[str, Any]:
             raw = NativeMTPConfig.from_dict(raw).to_dict()
         except (ValueError, TypeError) as exc:
             raise PlanCompileError(str(exc)) from exc
-        if (raw.get("native_config") or {}).get("model_type") == "qwen3_5_moe_text":
-            raise PlanCompileError(
-                "Native MoE MTP planning is not enabled until its routed/shared "
-                "expert structure is described"
-            )
+        try:
+            mtp_structure = resolve_draft_structure(raw)
+        except ValueError as exc:
+            raise PlanCompileError(str(exc)) from exc
+        native_model_type = (raw.get("native_config") or {}).get("model_type")
+        if native_model_type == "qwen3_5_moe_text":
+            if mtp_structure.get("ffn_type") != "native_mtp_moe":
+                raise PlanCompileError(
+                    "Native MoE MTP requires a native_mtp_moe draft structure"
+                )
+        elif mtp_structure.get("ffn_type") != "dense":
+            raise PlanCompileError("Native MTP requires a dense or native MoE draft structure")
         steps = _select(config, "training.mtp_steps")
         beta = _select(config, "training.mtp_step_weight_beta")
         if type(steps) is not int or steps <= 0:
@@ -320,6 +327,16 @@ def _load_draft_descriptor(config: DictConfig) -> dict[str, Any]:
             or _select(config, "training.draft_context_parallel_size", 1) != 1
         )):
             raise PlanCompileError("Native MTP packing/CP requires FA4; SDPA remains the CP1 reference")
+        if _select(config, "training.attention_backend") == "fa4" and (
+            native_model_type == "qwen3_5_moe_text"
+        ):
+            head_layout = resolve_draft_head_layout(raw)
+            if head_layout["head_dim"] == 256:
+                raise PlanCompileError(
+                    "Native MoE MTP with head_dim=256 does not support FA4 backward: "
+                    "flash-attn-4 fails on SM100 with 'SM100 backward with head_dim=256 "
+                    "does not support block sparsity'; keep training.attention_backend=sdpa"
+                )
         if _select(config, "training.compile_model", False):
             raise PlanCompileError("Native MTP whole-model compile has not been enabled")
         if _select(config, "inference.store_last_hidden_states"):

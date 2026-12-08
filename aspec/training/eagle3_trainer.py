@@ -32,7 +32,11 @@ from aspec.models.eagle3 import (
 from aspec.training import checkpoint
 from aspec.training.fsdp import apply_fsdp2, fsdp2_load_full_state_dict
 from aspec.training.optimizer import BF16Optimizer
-from aspec.training.trainer import DeferredTrainMetrics, Trainer
+from aspec.training.trainer import (
+    DeferredTrainMetrics,
+    Trainer,
+    observed_draft_attention_policy,
+)
 from aspec.utils.distributed import get_gloo_group
 from aspec.utils.logging import logger
 from aspec.utils.tensor import padding
@@ -268,18 +272,11 @@ class Eagle3Trainer(Trainer):
             self.args, "eagle3_target_cache", "lazy"
         )
         status["eagle3_loss_gradient_checkpointing"] = self.eagle3.loss_gradient_checkpointing
-        attention = getattr(getattr(self.draft_model, "midlayer", None), "self_attn", None)
-        observed = getattr(attention, "attention_observation", {})
-        if observed:
-            from aspec.config.draft_attention import (
-                resolve_draft_attention,
-                resolve_draft_head_layout,
-            )
-
-            raw = self.draft_model.config.to_dict()
-            policy = resolve_draft_attention(raw)
-            policy["head_layout"] = resolve_draft_head_layout(raw)
-            status["draft_attention"] = {**policy, "forward_observed": True}
+        draft_attention = observed_draft_attention_policy(
+            getattr(self, "draft_model", None)
+        )
+        if draft_attention is not None:
+            status["draft_attention"] = draft_attention
         return status
 
     def _init_target_lm_head(self, target_model_path: str) -> None:
