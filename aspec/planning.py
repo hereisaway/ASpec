@@ -327,6 +327,16 @@ def _load_draft_descriptor(config: DictConfig) -> dict[str, Any]:
             or _select(config, "training.draft_context_parallel_size", 1) != 1
         )):
             raise PlanCompileError("Native MTP packing/CP requires FA4; SDPA remains the CP1 reference")
+        if _select(config, "training.attention_backend") == "fa4" and (
+            native_model_type == "qwen3_5_moe_text"
+        ):
+            head_layout = resolve_draft_head_layout(raw)
+            if head_layout["head_dim"] == 256:
+                raise PlanCompileError(
+                    "Native MoE MTP with head_dim=256 does not support FA4 backward: "
+                    "flash-attn-4 fails on SM100 with 'SM100 backward with head_dim=256 "
+                    "does not support block sparsity'; keep training.attention_backend=sdpa"
+                )
         if _select(config, "training.compile_model", False):
             raise PlanCompileError("Native MTP whole-model compile has not been enabled")
         if _select(config, "inference.store_last_hidden_states"):

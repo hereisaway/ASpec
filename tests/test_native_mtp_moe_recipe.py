@@ -17,12 +17,13 @@
 import json
 from pathlib import Path
 
+import pytest
 import torch
 
 from aspec.config.train_config import load_config
 from aspec.models.draft import AutoDraftModelConfig, AutoEagle3DraftModel
 from aspec.models.draft.mtp import NativeMTPDraftModel
-from aspec.planning import _resolve_target_family, compile_execution_plan
+from aspec.planning import PlanCompileError, _resolve_target_family, compile_execution_plan
 from aspec.training.mtp_trainer import MTPTrainer
 from aspec.training.trainer_actor import _trainer_class_for_config
 from tools import recipes
@@ -54,6 +55,13 @@ def test_qwen36_moe_mtp_recipe_plan_and_model_contract():
         model = AutoEagle3DraftModel.from_config(cfg)
     assert isinstance(model, NativeMTPDraftModel)
     assert type(model.midlayer).__name__ == "Qwen3_5MoeDecoderLayer"
+
+
+def test_qwen36_moe_mtp_fa4_fails_closed_at_plan_time():
+    config = load_config(str(ROOT / RECIPE), save_snapshot=False)
+    config.training.attention_backend = "fa4"
+    with pytest.raises(PlanCompileError, match="head_dim=256 does not support FA4 backward"):
+        compile_execution_plan(config)
 
 
 def test_qwen36_moe_mtp_is_registered_as_a_release_recipe():

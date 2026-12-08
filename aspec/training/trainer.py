@@ -135,6 +135,32 @@ class DeferredTrainMetrics:
         return metrics
 
 
+def observed_draft_attention_policy(draft_model) -> dict | None:
+    """Report the resolved attention policy when a draft forward was observed.
+
+    Evidence checks read ``draft_attention.forward_observed`` together with the
+    resolved policy and head layout. Keep this independent of algorithm-specific
+    fields so every trainer can report a successful attention execution.
+    """
+    attention = getattr(
+        getattr(getattr(draft_model, "midlayer", None), "self_attn", None),
+        "attention_observation",
+        None,
+    )
+    if not attention:
+        return None
+
+    from aspec.config.draft_attention import (
+        resolve_draft_attention,
+        resolve_draft_head_layout,
+    )
+
+    raw = draft_model.config.to_dict()
+    policy = resolve_draft_attention(raw)
+    policy["head_layout"] = resolve_draft_head_layout(raw)
+    return {**policy, "forward_observed": True}
+
+
 class Trainer(abc.ABC):
     """Base trainer for async training pipeline.
 

@@ -174,6 +174,39 @@ def test_native_moe_feature_status_does_not_require_eagle_fields():
     assert status["mtp_gradient_checkpointing"] is True
 
 
+def test_native_moe_feature_status_reports_observed_attention_policy():
+    from types import SimpleNamespace
+
+    from aspec.config.draft_attention import (
+        resolve_draft_attention,
+        resolve_draft_head_layout,
+    )
+    from aspec.training.mtp_trainer import MTPTrainer
+
+    draft = model()
+    raw = draft.config.to_dict()
+    attention = getattr(draft.midlayer, "self_attn", None)
+    assert attention is not None
+    attention.attention_observation = {
+        "qkv_format": "thd", "kernel_backend": "fa4",
+        "backward_strategy": "fa4_fixed_sparse", "backward_observed": True,
+    }
+
+    trainer = object.__new__(MTPTrainer)
+    trainer.data_fetcher = None
+    trainer.draft_model = draft
+    trainer.args = SimpleNamespace(mtp_steps=3, gradient_checkpointing=True,
+                                   attention_backend="sdpa",
+                                   draft_context_parallel_size=1)
+    trainer.dp_rank = trainer.cache_rank = trainer.cp_rank = 0
+    status = trainer.get_feature_contract_status()
+    policy = resolve_draft_attention(raw)
+    policy["head_layout"] = resolve_draft_head_layout(raw)
+    assert status["draft_attention"] == {**policy, "forward_observed": True}
+    assert status["draft_attention"]["head_layout"]["head_dim"] == 8
+    assert "eagle3_target_cache" not in status
+
+
 def test_qwen36_moe_config_builds_the_fused_expert_predictor():
     raw = json.loads((ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json").read_text())
     config = NativeMTPConfig.from_dict(raw)

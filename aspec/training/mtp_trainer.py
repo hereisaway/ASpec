@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from aspec.models.mtp import MTPModel
 from aspec.training import checkpoint
 from aspec.training.eagle3_trainer import Eagle3Trainer
-from aspec.training.trainer import Trainer
+from aspec.training.trainer import Trainer, observed_draft_attention_policy
 
 
 class MTPTrainer(Eagle3Trainer):
@@ -32,6 +32,11 @@ class MTPTrainer(Eagle3Trainer):
         status = dict(Trainer.get_feature_contract_status(self))
         status["mtp_steps"] = self.args.mtp_steps
         status["mtp_gradient_checkpointing"] = bool(self.args.gradient_checkpointing)
+        draft_attention = observed_draft_attention_policy(
+            getattr(self, "draft_model", None)
+        )
+        if draft_attention is not None:
+            status["draft_attention"] = draft_attention
         return status
 
     def _load_algorithm_weights(self, draft_model, target_model_path):
