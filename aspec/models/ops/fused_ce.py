@@ -149,6 +149,11 @@ if not _triton_unavailable():
         best_col = tl.min(tl.where(tmax == best_val, arg_col, float(V)), 0)
         first_nan = tl.min(nan_col, 0)
         best_col = tl.where(first_nan < V, first_nan, best_col)
+        # PyTorch's CE propagates NaN through the whole row, including when the
+        # NaN sits in a final partial tile whose max is -inf. Make the row
+        # normalizer NaN as well so the loss and every gradient in that row
+        # stay NaN instead of the tile being dropped as empty.
+        log_total = tl.where(first_nan < V, float("nan"), log_total)
         target = tl.load(Targets + row).to(tl.int64)
         tl.device_assert(
             (target >= 0) & (target < V),

@@ -113,6 +113,28 @@ def test_nan_row_propagates():
     torch.testing.assert_close(nll[1:], ref_nll[1:], rtol=1e-4, atol=1e-5)
 
 
+def test_nan_in_final_partial_tile_propagates_through_row():
+    logits = torch.zeros(64, 4097, device="cuda", dtype=torch.bfloat16)
+    logits[0, -1] = float("nan")
+    targets = torch.zeros(64, device="cuda", dtype=torch.int64)
+
+    logits_ref = logits.detach().clone().requires_grad_(True)
+    ref_nll = F.cross_entropy(logits_ref.float(), targets, reduction="none")
+    ref_nll.sum().backward()
+
+    logits_fused = logits.detach().clone().requires_grad_(True)
+    nll, _ = ce_from_logits(logits_fused, targets)
+    nll.sum().backward()
+
+    assert torch.isnan(nll[0])
+    assert torch.isnan(ref_nll[0])
+    # The NaN is in a final partial tile whose max is -inf; PyTorch still
+    # propagates it through the whole row, so every gradient there is NaN.
+    assert torch.isnan(logits_fused.grad[0]).all()
+    assert torch.isnan(logits_ref.grad[0]).all()
+    torch.testing.assert_close(nll[1:], ref_nll[1:], rtol=1e-4, atol=1e-5)
+
+
 def test_all_negative_inf_row_propagates_nan():
     logits = torch.full((64, 4097), float("-inf"), device="cuda",
                         dtype=torch.bfloat16)
@@ -129,7 +151,7 @@ def test_non_contiguous_logits_fall_back():
         ce_from_logits(logits, targets)
 
 
-def _make_domino_model():
+def _make_domino_model(lambda_base=0.3):
     config = DominoConfig(
         hidden_size=32,
         intermediate_size=64,
@@ -161,7 +183,7 @@ def _make_domino_model():
         num_anchors=8,
         attention_backend="sdpa",
         loss_decay_gamma=0.0,
-        lambda_base=0.3,
+        lambda_base=lambda_base,
     )
 
 
@@ -184,35 +206,34 @@ def _make_domino_inputs():
     }
 
 
-def test_domino_dispatch_matches_reference(monkeypatch):
-    model = _make_domino_model().to(device="cuda")
-    inputs = _make_domino_inputs()
-    model.train()
+def _run_dispatch_comparison(model, inputs, monkeypatch):
+    real_use = domino_module.use_fused_ce
+    real_ce = domino_module.ce_from_logits
 
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        monkeypatch.setattr(domino_module, "use_fused_ce", lambda *_: False)
-        loss_ref, *_ = model(**inputs)
-        loss_ref.backward()
-        grads_ref = {
-            name: param.grad.detach().clone()
-            for name, param in model.named_parameters()
-            if param.grad is not None
-        }
-        model.zero_grad(set_to_none=True)
+    monkeypatch.setattr(domino_module, "use_fused_ce", lambda *_: False)
+    loss_ref, *_ = model(**inputs)
+    loss_ref.backward()
+    grads_ref = {
+        name: param.grad.detach().clone()
+        for name, param in model.named_parameters()
+        if param.grad is not None
+    }
+    model.zero_grad(set_to_none=True)
 
-        calls = []
-        real_ce = domino_module.ce_from_logits
+    calls = []
 
-        def counted_ce(logits, targets):
-            calls.append(1)
-            return real_ce(logits, targets)
+    def counted_ce(logits, targets):
+        calls.append(1)
+        return real_ce(logits, targets)
 
-        monkeypatch.setattr(domino_module, "use_fused_ce", lambda *_: True)
-        monkeypatch.setattr(domino_module, "ce_from_logits", counted_ce)
-        loss_fused, *_ = model(**inputs)
-        loss_fused.backward()
+    # Restore the real predicate; the count proves both corrected and
+    # backbone branches actually took the fused path.
+    monkeypatch.setattr(domino_module, "use_fused_ce", real_use)
+    monkeypatch.setattr(domino_module, "ce_from_logits", counted_ce)
+    loss_fused, *_ = model(**inputs)
+    loss_fused.backward()
 
-    assert calls
+    assert len(calls) == 2
     torch.testing.assert_close(loss_fused, loss_ref, rtol=2e-2, atol=2e-3)
     for name, param in model.named_parameters():
         if param.grad is None:
@@ -220,3 +241,20 @@ def test_domino_dispatch_matches_reference(monkeypatch):
             continue
         assert name in grads_ref, name
         _assert_gradient_close(param.grad, grads_ref[name], name)
+
+
+def test_domino_dispatch_matches_reference(monkeypatch):
+    model = _make_domino_model().to(device="cuda")
+    inputs = _make_domino_inputs()
+    model.train()
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        _run_dispatch_comparison(model, inputs, monkeypatch)
+
+
+@pytest.mark.parametrize("lambda_base", [0.0, 0.3, 1.0])
+def test_domino_bf16_dispatch_matches_reference(monkeypatch, lambda_base):
+    model = _make_domino_model(lambda_base=lambda_base).to(
+        device="cuda", dtype=torch.bfloat16)
+    inputs = _make_domino_inputs()
+    model.train()
+    _run_dispatch_comparison(model, inputs, monkeypatch)
