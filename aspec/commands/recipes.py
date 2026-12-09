@@ -311,6 +311,7 @@ def run_acceptance(recipe, entry, output, steps, *, inputs, prepared_config=None
         )
     memory_monitor = None
     memory_stream = None
+    native_export_pending = bool(entry.get("native_export_pending", False))
     result = {
         "recipe": recipe,
         "scope": "bounded training/resume/native export",
@@ -320,6 +321,9 @@ def run_acceptance(recipe, entry, output, steps, *, inputs, prepared_config=None
         "catalog": entry,
         "launcher_environment": {key: os.environ.get(key) for key in entry.get("environment", {})},
         "stages": [],
+        "native_export": {
+            "status": "pending",
+        },
         "additional_gates": [
             "held-out quality",
             "serving decode",
@@ -347,6 +351,7 @@ def run_acceptance(recipe, entry, output, steps, *, inputs, prepared_config=None
                 stderr=subprocess.STDOUT,
             )
         execute([sys.executable, "-m", "aspec.commands.doctor", "--gpu"], output / "doctor.log")
+        exports_done = 0
         for index, config in enumerate(entry["configs"]):
             stage = output / f"stage-{index + 1}"
             stage.mkdir()
@@ -445,15 +450,30 @@ def run_acceptance(recipe, entry, output, steps, *, inputs, prepared_config=None
                     from aspec.commands._recipe_capacity import audit_long_run
 
                     audit_long_run(run)
-            announce("Exporting the Draft and checking strict loading")
-            for child in children:
-                export_asset(
-                    stage / "resumed" / child / "checkpoints" / f"iter_{steps + 1:07d}",
-                    stage / (f"asset-{child}" if child else "asset"),
-                    log_prefix=(stage / (f"asset-{child}" if child else "asset"))
-                    if prepared_config is not None else None,
-                )
+            if native_export_pending:
+                announce("Native export pending (follow-up PR); skipping export")
+                result["native_export"] = {
+                    "status": "pending",
+                    "reason": "native export is a follow-up PR",
+                }
+            else:
+                announce("Exporting the Draft and checking strict loading")
+                try:
+                    for child in children:
+                        export_asset(
+                            stage / "resumed" / child / "checkpoints" / f"iter_{steps + 1:07d}",
+                            stage / (f"asset-{child}" if child else "asset"),
+                            log_prefix=(stage / (f"asset-{child}" if child else "asset"))
+                            if prepared_config is not None else None,
+                        )
+                except BaseException as export_error:
+                    result["native_export"]["status"] = "failed"
+                    result["native_export"]["error"] = str(export_error)
+                    raise
+                exports_done += 1
             result["stages"].append({"config": config, "status": "passed"})
+        if not native_export_pending and exports_done == len(entry["configs"]):
+            result["native_export"]["status"] = "passed"
         if memory_monitor is not None:
             stop_memory_monitor(memory_monitor, memory_stream)
             memory_monitor = None

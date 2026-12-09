@@ -88,8 +88,12 @@ Training replays each accumulation window without gradients to pool one detached
 `alignment_ce`, restores the RNG state, then runs the real forward/backward over
 the same microbatches. Scope is dense full attention, FlexAttention, padded
 inputs, CP1 and non-packing; Plan and exact resume pin the DSpine objective and
-config. A runnable recipe, export, consumer/acceptance validation and a bounded
-SpecForge comparison remain pending.
+config. The catalog recipe trains from `configs/recipes/dspine_qwen3_8b.yaml`;
+held-out evaluation reports the backbone, refinement and alignment components,
+per-position backbone observations and both backbone/refinement accuracy.
+`tools/validation/dspine_one_step_parity.py` writes a fixed-anchor one-step
+report for a bounded comparison. Export, consumer/acceptance validation and a
+bounded SpecForge loss-curve comparison remain pending.
 
 ## EAGLE4: two stages
 

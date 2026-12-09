@@ -330,11 +330,16 @@ class DSpineModel(DFlashModel):
 
         with torch.no_grad():
             binary = proposal_supervised.float()
-            count = binary.sum().clamp(min=1.0)
+            support = binary.sum()
+            count = support.clamp(min=1.0)
             correct = (
                 (draft_logits.argmax(-1) == proposal_labels) & (binary > 0.5)
             )
             accuracy = correct.float().sum() / count
+            refined_candidates = candidates.gather(
+                -1, scores.argmax(-1, keepdim=True)
+            ).squeeze(-1)
+            correct_refined = (refined_candidates == proposal_labels) & (binary > 0.5)
             count_pp = binary.sum(dim=0)
             loss_pp = (ce_per_token * binary).sum(dim=0) / count_pp.clamp(min=1.0)
             acc_pp = correct.float().sum(dim=0) / count_pp.clamp(min=1.0)
@@ -356,6 +361,8 @@ class DSpineModel(DFlashModel):
             "dspine/refinement_loss": (refinement.detach(), sequence_denominator),
             "dspine/refinement_ce_mean": (ref_ce_mean.detach(), torch.tensor(1.0, device=device)),
             "dspine/refinement_l1_mean": (ref_l1_mean.detach(), torch.tensor(1.0, device=device)),
+            "dspine/backbone_acc": (correct.float().sum(), support),
+            "dspine/refinement_acc": (correct_refined.float().sum(), support),
             "dspine/alignment_loss": (alignment.detach(), token_denominator.detach()),
             "dspine/alignment_ce": (
                 alignment_ce * sequence_denominator,

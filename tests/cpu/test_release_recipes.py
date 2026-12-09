@@ -83,7 +83,7 @@ def test_qwen8b_recipes_plan_without_target_override(name, monkeypatch):
 
 def test_catalog_exactly_covers_formal_files():
     entries = recipes.catalog()
-    assert len(entries) == 18
+    assert len(entries) == 19
     declared = {p for entry in entries.values() for p in entry["configs"]}
     assert declared == {
         str(p.relative_to(recipes.ROOT)) for p in (recipes.ROOT / "configs/recipes").glob("*.yaml")
@@ -320,6 +320,109 @@ def test_long_capacity_samples_target_and_draft_allocations(tmp_path, monkeypatc
     assert result["status"] == "passed" and len(result["capacity"]["devices"]) == 8
     selected = next(value.removeprefix("--id=") for value in commands[0] if value.startswith("--id="))
     assert set(selected.split(",")) == set(map(str, range(8)))
+
+
+def test_dspine_acceptance_marks_native_export_pending(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from aspec.commands import recipes as command_module
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setattr(command_module, "execute", lambda *_a, **_k: None)
+    monkeypatch.setattr(command_module, "audit_run", lambda *_a, **_k: [""])
+    export = Mock()
+    monkeypatch.setattr(command_module, "export_asset", export)
+    output = tmp_path / "dspine-accept"
+    command_module.run_acceptance(
+        "dspine", recipes.catalog()["dspine"], output, 8, inputs={}
+    )
+    result = json.loads((output / "acceptance.json").read_text())
+    assert result["status"] == "passed"
+    assert result["native_export"]["status"] == "pending"
+    assert "follow-up" in result["native_export"]["reason"]
+    export.assert_not_called()
+
+
+def test_native_export_status_reflects_roundtrip_outcome(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    import pytest
+
+    from aspec.commands import recipes as command_module
+
+    entry = dict(recipes.catalog()["dspark"])
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setattr(command_module, "execute", lambda *_a, **_k: None)
+    monkeypatch.setattr(command_module, "audit_run", lambda *_a, **_k: [""])
+
+    export = Mock()
+    monkeypatch.setattr(command_module, "export_asset", export)
+    output = tmp_path / "passed"
+    command_module.run_acceptance("dspark", entry, output, 8, inputs={})
+    assert json.loads((output / "acceptance.json").read_text())["native_export"]["status"] == "passed"
+    export.assert_called_once()
+
+    export = Mock(side_effect=RuntimeError("strict load failed"))
+    monkeypatch.setattr(command_module, "export_asset", export)
+    output = tmp_path / "failed"
+    with pytest.raises(RuntimeError, match="strict load failed"):
+        command_module.run_acceptance("dspark", entry, output, 8, inputs={})
+    result = json.loads((output / "acceptance.json").read_text())
+    assert result["status"] == "failed"
+    assert result["native_export"]["status"] == "failed"
+    assert "strict load failed" in result["native_export"]["error"]
+
+
+def test_native_export_stays_pending_when_training_fails(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from aspec.commands import recipes as command_module
+
+    entry = dict(recipes.catalog()["dspark"])
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setattr(command_module, "audit_run", lambda *_a, **_k: [""])
+
+    def fail_training(*args, **_kwargs):
+        if any("_recipe_smoke" in str(arg) for arg in args):
+            raise RuntimeError("trainer exploded")
+
+    monkeypatch.setattr(command_module, "execute", fail_training)
+    export = Mock()
+    monkeypatch.setattr(command_module, "export_asset", export)
+    output = tmp_path / "train-fail"
+    with pytest.raises(RuntimeError, match="trainer exploded"):
+        command_module.run_acceptance("dspark", entry, output, 8, inputs={})
+    result = json.loads((output / "acceptance.json").read_text())
+    assert result["status"] == "failed"
+    assert result["native_export"]["status"] == "pending"
+    export.assert_not_called()
+
+
+def test_native_export_fails_if_a_later_stage_fails(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from aspec.commands import recipes as command_module
+
+    entry = dict(recipes.catalog()["eagle4"])
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setattr(command_module, "execute", lambda *_a, **_k: None)
+    monkeypatch.setattr(command_module, "audit_run", lambda *_a, **_k: [""])
+    calls = []
+
+    def export_twice(*_args, **_kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("stage 2 strict load failed")
+
+    monkeypatch.setattr(command_module, "export_asset", Mock(side_effect=export_twice))
+    output = tmp_path / "stage-fail"
+    with pytest.raises(RuntimeError, match="stage 2 strict load failed"):
+        command_module.run_acceptance("eagle4", entry, output, 8, inputs={})
+    result = json.loads((output / "acceptance.json").read_text())
+    assert result["status"] == "failed"
+    assert result["native_export"]["status"] == "failed"
+    assert "stage 2 strict load failed" in result["native_export"]["error"]
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("action", ["fail", "slow"])

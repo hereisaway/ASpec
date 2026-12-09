@@ -7,6 +7,8 @@ training defaults. EAGLE4's candidate-stage config requires a trained first-stag
 
 The optional validation command exports and reloads a native asset. `native_only_export` marks workflows
 whose supported export boundary is native-only; `false` does not disable the native roundtrip.
+`native_export_pending` marks a workflow whose native export is not implemented yet; its acceptance
+report records the export stage as `pending` after training and recovery.
 
 Use each recipe's documented inputs and check capacity on your own hardware.
 The [shared Target walkthrough](../../examples/qwen3-8b-shared-target/README.md) uses

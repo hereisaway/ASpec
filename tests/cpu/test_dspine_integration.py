@@ -492,6 +492,16 @@ def test_dspine_loss_components_pool_like_the_objective(monkeypatch):
     assert reduced["train/dspine/backbone_ce"] == pytest.approx(1.5)
 
 
+def test_dspine_eval_reports_held_out_refinement_accuracy(monkeypatch):
+    trainer = _mount_trainer(monkeypatch, _trainer_args())
+    steps = [
+        {"dspine/refinement_acc": (torch.tensor(3.0), torch.tensor(4.0))},
+        {"dspine/refinement_acc": (torch.tensor(1.0), torch.tensor(2.0))},
+    ]
+    reduced = trainer._reduce_loss_components(steps, "eval/")
+    assert reduced["eval/dspine/refinement_acc"] == pytest.approx(4.0 / 6.0)
+
+
 def test_dspine_metrics_use_the_optimized_objective(monkeypatch):
     trainer = _mount_trainer(monkeypatch, _trainer_args())
     monkeypatch.setattr(
@@ -513,6 +523,64 @@ def test_dspine_metrics_use_the_optimized_objective(monkeypatch):
     assert metrics["perf/forward_time"] == pytest.approx(1.25)
     assert metrics["perf/prepass_time"] == pytest.approx(0.25)
     assert trainer._aggregate_eval_metrics([])["eval/avg_loss"] == 1.5
+
+
+def test_dspine_eval_logs_held_out_components(monkeypatch):
+    trainer = _mount_trainer(monkeypatch, _trainer_args())
+    logs = []
+    monkeypatch.setattr(dspine_trainer_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(
+        dspine_trainer_module.logger,
+        "info",
+        lambda message, *args: logs.append(message % args if args else message),
+    )
+    monkeypatch.setattr(
+        DFlashTrainer,
+        "_aggregate_eval_metrics",
+        lambda self, all_step_metrics: {
+            "eval/dspine/loss": 1.5,
+            "eval/dspine/backbone_ce": 2.0,
+            "eval/dspine/refinement_ce": 0.5,
+            "eval/dspine/alignment_loss": 0.25,
+            "eval/dspine/backbone_acc": 0.5,
+            "eval/dspine/refinement_acc": 0.25,
+            "eval/simulated_acc_len": 1.5,
+        },
+    )
+    metrics = trainer._aggregate_eval_metrics([])
+    assert metrics["eval/avg_loss"] == 1.5
+    assert any(
+        "dspine eval" in message
+        and "backbone_ce=2.0000" in message
+        and "refinement_acc=0.2500" in message
+        for message in logs
+    )
+
+
+def test_dspine_eval_log_uses_prediction_prefix(monkeypatch):
+    trainer = _mount_trainer(monkeypatch, _trainer_args())
+    logs = []
+    monkeypatch.setattr(dspine_trainer_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(
+        dspine_trainer_module.logger,
+        "info",
+        lambda message, *args: logs.append(message % args if args else message),
+    )
+    monkeypatch.setattr(
+        DSpineTrainer,
+        "_prediction_metric_prefix",
+        lambda self: "suffix_",
+    )
+    monkeypatch.setattr(
+        DFlashTrainer,
+        "_aggregate_eval_metrics",
+        lambda self, all_step_metrics: {
+            "eval/dspine/loss": 1.0,
+            "eval/suffix_simulated_acc_len": 2.5,
+        },
+    )
+    trainer._aggregate_eval_metrics([])
+    assert any("sim_acc_len=2.50" in message for message in logs)
 
 
 @pytest.mark.parametrize(
