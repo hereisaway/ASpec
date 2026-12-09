@@ -373,6 +373,58 @@ def test_native_export_status_reflects_roundtrip_outcome(tmp_path, monkeypatch):
     assert "strict load failed" in result["native_export"]["error"]
 
 
+def test_native_export_stays_pending_when_training_fails(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from aspec.commands import recipes as command_module
+
+    entry = dict(recipes.catalog()["dspark"])
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setattr(command_module, "audit_run", lambda *_a, **_k: [""])
+
+    def fail_training(*args, **_kwargs):
+        if any("_recipe_smoke" in str(arg) for arg in args):
+            raise RuntimeError("trainer exploded")
+
+    monkeypatch.setattr(command_module, "execute", fail_training)
+    export = Mock()
+    monkeypatch.setattr(command_module, "export_asset", export)
+    output = tmp_path / "train-fail"
+    with pytest.raises(RuntimeError, match="trainer exploded"):
+        command_module.run_acceptance("dspark", entry, output, 8, inputs={})
+    result = json.loads((output / "acceptance.json").read_text())
+    assert result["status"] == "failed"
+    assert result["native_export"]["status"] == "pending"
+    export.assert_not_called()
+
+
+def test_native_export_fails_if_a_later_stage_fails(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from aspec.commands import recipes as command_module
+
+    entry = dict(recipes.catalog()["eagle4"])
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setattr(command_module, "execute", lambda *_a, **_k: None)
+    monkeypatch.setattr(command_module, "audit_run", lambda *_a, **_k: [""])
+    calls = []
+
+    def export_twice(*_args, **_kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("stage 2 strict load failed")
+
+    monkeypatch.setattr(command_module, "export_asset", Mock(side_effect=export_twice))
+    output = tmp_path / "stage-fail"
+    with pytest.raises(RuntimeError, match="stage 2 strict load failed"):
+        command_module.run_acceptance("eagle4", entry, output, 8, inputs={})
+    result = json.loads((output / "acceptance.json").read_text())
+    assert result["status"] == "failed"
+    assert result["native_export"]["status"] == "failed"
+    assert "stage 2 strict load failed" in result["native_export"]["error"]
+    assert len(calls) == 2
+
+
 @pytest.mark.parametrize("action", ["fail", "slow"])
 def test_fault_cli_dispatches_selected_action(action, tmp_path, monkeypatch):
     import sys

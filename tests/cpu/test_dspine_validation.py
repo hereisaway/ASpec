@@ -231,6 +231,22 @@ def test_run_rejects_train_mode_with_replacement_enabled():
     assert report["gradients"]
 
 
+def test_train_mode_guard_uses_scheduled_replacement():
+    fixture = build_fixture(seed=4)
+    fixture["mode"] = "train"
+    fixture["config"]["dspine_config"].pop("replacement_probability")
+    fixture["global_step"] = 0
+    fixture["total_steps"] = 1
+    with pytest.raises(ValueError, match="replacement-off"):
+        run_fixture(fixture)
+
+    fixture["config"]["dspine_config"]["replacement_probability"] = 0.5
+    fixture["global_step"] = 50
+    fixture["total_steps"] = 100
+    report = run_fixture(fixture)
+    assert report["fixture_mode"] == "train"
+
+
 def test_cli_prepare_run_and_compare(tmp_path):
     fixture_path = tmp_path / "fixture.pt"
     report_path = tmp_path / "report.json"

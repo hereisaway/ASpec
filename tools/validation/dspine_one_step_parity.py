@@ -211,13 +211,19 @@ def run_fixture(
     mode = fixture.get("mode", "eval")
     if mode not in {"train", "eval"}:
         raise ValueError(f"unsupported fixture mode: {mode!r}")
-    if mode == "train" and float(
-        fixture["config"].get("dspine_config", {}).get("replacement_probability", 0.0)
-    ) > 0:
-        raise ValueError(
-            "the parity scaffold only supports replacement-off comparisons; "
-            "set replacement_probability=0 or use mode=eval"
+    if mode == "train":
+        from aspec.models.draft.dspine import DSpineOptions
+
+        options = DSpineOptions(**fixture["config"].get("dspine_config", {}))
+        _, scheduled_replacement = options.schedule(
+            int(fixture.get("global_step", 0)), fixture.get("total_steps")
         )
+        if scheduled_replacement > 0:
+            raise ValueError(
+                "the parity scaffold only supports replacement-off comparisons; "
+                "set replacement_probability=0, advance the schedule past its end, "
+                "or use mode=eval"
+            )
     if attention_backend is None:
         attention_backend = fixture.get("attention_backend", "sdpa")
     model = _build_model(fixture, device, dtype, attention_backend)
