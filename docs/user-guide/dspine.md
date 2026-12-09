@@ -82,12 +82,12 @@ on the same H100 PCIe and software versions as above measured:
 
 | Cell | Median | Peak extra |
 | --- | ---: | ---: |
-| PyTorch L1 path | 55.61 ms | 6.44 GB |
-| Tiled L1 path | 48.39 ms | 4.10 GB |
+| PyTorch L1 path | 60.92 ms | 6.44 GB |
+| Tiled L1 path | 54.47 ms | 4.10 GB |
 
-The real path is about 1.15x faster and uses about 2.33 GB less peak extra;
+The real path is about 1.12x faster and uses about 2.33 GB less peak extra;
 loss matched exactly and the full parameter-gradient relative L2 delta was
-`1.7e-4`. `teacher_probs` is still materialized for the refinement candidate
+`1.3e-4`. `teacher_probs` is still materialized for the refinement candidate
 mass in both cells, so this gain is smaller than the isolated L1-cell table.
 
 ## Recipe and held-out observations

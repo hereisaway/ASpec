@@ -147,6 +147,12 @@ def _run_cell(name, args, model, inputs, fused):
         for _ in range(args.warmup):
             step()
         torch.cuda.synchronize()
+        expected_backend = "tiled_fp32" if fused else "torch"
+        if model.l1_loss_backend != expected_backend:
+            raise SystemExit(
+                f"{name} cell selected {model.l1_loss_backend!r}, "
+                f"expected {expected_backend!r}; refusing an invalid comparison"
+            )
         model.zero_grad(set_to_none=True)
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
@@ -189,6 +195,8 @@ def main():
     if not torch.cuda.get_device_capability(0) == (9, 0):
         raise SystemExit("this benchmark requires an SM90 device")
     torch.cuda.set_device(0)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
     model = _make_model(args)
     inputs = _make_inputs(args)
 
