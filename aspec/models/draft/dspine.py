@@ -144,6 +144,18 @@ def normalize_official_dspine_config(raw: dict) -> dict:
     bridge = nested.get("selected_prefix_code_bridge") or {}
     if not isinstance(bridge, dict):
         raise ValueError("Official DSpine config has an invalid selected_prefix_code_bridge")
+    # ASpec only supports causal draft blocks with independent feature writes and
+    # last-write refinement. Reject explicit published settings that disable them
+    # instead of silently normalizing them away.
+    for key, expected in (
+        ("draft_block_causal", True),
+        ("selected_prefix_feature_write_mode", "independent"),
+        ("selected_prefix_feature_writes", True),
+        ("selected_prefix_last_write_refine", True),
+    ):
+        value = nested.get(key, expected)
+        if value != expected:
+            raise ValueError(f"Official DSpine config has unsupported dflash_config.{key}={value!r}")
 
     layer_ids = nested.get("target_layer_ids", raw.get("target_layer_ids"))
     if not isinstance(layer_ids, list) or not layer_ids:
@@ -155,6 +167,7 @@ def normalize_official_dspine_config(raw: dict) -> dict:
     raw["architectures"] = ["DSpineDraftModel"]
     raw["model_type"] = "dspine"
     raw["is_causal"] = True
+    raw["block_size"] = nested.get("draft_block_size", raw.get("block_size", 16))
     raw["block_size"] = nested.get("draft_block_size", raw.get("block_size", 16))
     for key in ("mask_token_id", "target_layer_ids", "target_hidden_size"):
         value = nested.get(key, raw.get(key))
@@ -178,18 +191,20 @@ def normalize_official_dspine_config(raw: dict) -> dict:
         "replacement_end_ratio",
         "candidate_mass_threshold",
     )
-    for key in option_keys:
-        if key in bridge:
-            options[key] = bridge[key]
-        elif key in nested:
-            options[key] = nested[key]
+    # Resolve nested aliases first, then canonical nested keys. Both forms must
+    # override a flat fallback the same way.
     for alias, key in (
         ("code_size", "transfer_rank"),
         ("rank", "transfer_rank"),
         ("head_topk", "top_k"),
     ):
-        if alias in bridge and key not in options:
+        if alias in bridge:
             options[key] = bridge[alias]
+    for key in option_keys:
+        if key in bridge:
+            options[key] = bridge[key]
+        elif key in nested:
+            options[key] = nested[key]
     raw["dspine_config"] = options
     raw.pop("auto_map", None)
     raw.pop("max_window_layers", None)

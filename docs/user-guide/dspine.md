@@ -160,8 +160,10 @@ serving-specific candidate sampler that ASpec does not represent; use
 `aspec.draft_artifact.DSpineConsumer` builds one block proposal from a known
 prefix, ordered Target layer features and the borrowed Target output head. It
 runs the block-parallel DFlash backbone with the same causal block mask as
-training, takes the draft's own top-k shortlist and rescores it with the exact
-last-write refinement using the ground-truth predecessor. It fails closed on a
+training, takes the draft's own top-k shortlist and rescores each position
+sequentially with the exact last-write refinement. Each position uses the token
+selected at the previous position as its predecessor (the anchor for the first
+proposal), matching the training refinement contract. It fails closed on a
 wrong algorithm, block size, uninitialized transfer space, missing head shape or
 a proposal beyond `max_position_embeddings`. The caller still owns the verifier,
 KV cache and acceptance.

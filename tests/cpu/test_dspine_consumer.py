@@ -51,6 +51,11 @@ def _setup(seed=0):
     model = AutoEagle3DraftModel.from_config(config, torch_dtype=torch.float32)
     head = torch.randn(raw["vocab_size"], raw["hidden_size"])
     model.initialize_transfer_space(head)
+    with torch.no_grad():
+        injection = model.injection
+        for write in injection.writes:
+            write.weight.normal_(0, 0.05)
+        injection.predecessor_gate.weight.normal_(0, 0.05)
     return raw, model, head
 
 
@@ -81,11 +86,23 @@ def _reference(raw, model, head, input_ids, target_features):
     pre = output.pre_injection[..., 1:, :]
     logits = F.linear(hidden[..., 1:, :], head)
     candidates = torch.topk(logits, raw["dspine_config"]["top_k"], dim=-1).indices
-    refined = model.refine(pre, labels[..., :-1])
     embeds = F.embedding(candidates, head)
-    scores = torch.einsum("...h,...kh->...k", refined, embeds).float()
-    best = scores.argmax(-1, keepdim=True)
-    return candidates.gather(-1, best).reshape(1, -1)
+
+    # Independent sequential refinement: predecessor for row k is the token
+    # selected at row k-1, starting from the anchor token at the prompt tail.
+    predecessor = input_ids[0, -1].reshape(1, 1)
+    picked = []
+    for position in range(bs - 1):
+        refined = model.refine(pre[:, :, position : position + 1, :], predecessor)
+        scores = torch.einsum(
+            "...h,...kh->...k", refined, embeds[:, :, position : position + 1]
+        ).float()
+        current = candidates[:, :, position : position + 1].gather(
+            -1, scores.argmax(-1, keepdim=True)
+        )
+        picked.append(current.reshape(1, -1))
+        predecessor = current.reshape(1, 1)
+    return torch.cat(picked, dim=1)
 
 
 def test_consumer_matches_training_refine_path():
@@ -99,6 +116,42 @@ def test_consumer_matches_training_refine_path():
     torch.testing.assert_close(got, expected, atol=0, rtol=0)
     assert got.shape == (1, raw["block_size"] - 1)
     assert int(got.max()) < raw["vocab_size"]
+
+
+def test_consumer_position_guard_allows_last_valid_proposal():
+    raw, model, head = _setup(seed=11)
+    consumer = DSpineConsumer(model, block_size=raw["block_size"])
+    width = raw["target_hidden_size"]
+    max_pos = raw["max_position_embeddings"]
+
+    ok_ids = torch.randint(0, 31, (1, max_pos - raw["block_size"] + 1))
+    consumer.propose(ok_ids, torch.randn(1, ok_ids.shape[1], width), lm_head_weight=head)
+
+    bad_ids = torch.randint(0, 31, (1, max_pos - raw["block_size"] + 2))
+    with pytest.raises(ValueError, match="position range"):
+        consumer.propose(bad_ids, torch.randn(1, bad_ids.shape[1], width), lm_head_weight=head)
+
+
+def test_refinement_uses_previously_selected_token_as_predecessor(monkeypatch):
+    raw, model, head = _setup(seed=13)
+    consumer = DSpineConsumer(model, block_size=raw["block_size"])
+    ids = torch.randint(0, 31, (1, 6))
+    feats = torch.randn(1, 6, raw["target_hidden_size"])
+
+    seen = []
+    original_refine = model.refine
+
+    def spy_refine(hidden, predecessor_ids):
+        seen.append(predecessor_ids.detach().clone())
+        return original_refine(hidden, predecessor_ids)
+
+    monkeypatch.setattr(model, "refine", spy_refine)
+    tokens = consumer.propose(ids, feats, lm_head_weight=head)["token_ids"]
+
+    assert len(seen) == raw["block_size"] - 1
+    assert int(seen[0].item()) == int(ids[0, -1].item())
+    for index in range(1, len(seen)):
+        assert int(seen[index].item()) == int(tokens[0, index - 1].item())
 
 
 def test_consumer_is_causal_to_future_target_features():

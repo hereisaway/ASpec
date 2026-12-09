@@ -463,7 +463,9 @@ class DSpineConsumer:
             raise ValueError("Frozen Target output head shape does not match the Draft")
         if input_ids.device != target_features.device or input_ids.device != lm_head_weight.device:
             raise ValueError("Proposal IDs, features and output head must share a device")
-        if length + self.block_size > config.max_position_embeddings:
+        # Draft positions span anchor..anchor+block_size-1 == length-1..length+bs-2.
+        # The last position is length+block_size-2, which must stay within range.
+        if length + self.block_size - 1 > config.max_position_embeddings:
             raise ValueError("Proposal exceeds the artifact's supported position range")
 
         model = self.model
@@ -472,9 +474,8 @@ class DSpineConsumer:
         anchor = torch.tensor([[length - 1]], device=device, dtype=torch.long)
         keep = torch.ones_like(anchor, dtype=torch.bool)
 
-        # Labels for the single block: anchor token followed by the known prefix
-        # tail padded with the mask token. Only the first proposal position is
-        # consumed; causal masks prevent later rows from affecting it.
+        # Labels seed the backbone's noise embedding: only the anchor token is
+        # known; proposal positions are MASK because their tokens are predicted.
         labels = torch.full((1, 1, bs), config.mask_token_id, dtype=torch.long, device=device)
         labels[0, 0, 0] = input_ids[0, -1]
 
@@ -501,13 +502,25 @@ class DSpineConsumer:
         pre_injection = output.pre_injection[..., 1:, :]  # (1, 1, bs-1, D)
         draft_logits = F.linear(hidden[..., 1:, :], lm_head_weight)
         candidates = torch.topk(draft_logits, self.top_k, dim=-1).indices
-        predecessors = labels[..., :-1]
-        refined = model.refine(pre_injection, predecessors)
         candidate_embeds = F.embedding(candidates, lm_head_weight)
-        scores = torch.einsum("...h,...kh->...k", refined, candidate_embeds).float()
-        best = scores.argmax(-1, keepdim=True)
-        tokens = candidates.gather(dim=-1, index=best).reshape(1, -1)
-        return {"token_ids": tokens, "algorithm": "dspine"}
+
+        # Refinement uses the token chosen at the previous position as the
+        # predecessor, matching training. The shortlist comes from the single
+        # block-parallel pass; only the refinement/rescoring is sequential.
+        predecessor = input_ids[0, -1].reshape(1, 1)
+        tokens = []
+        for position in range(self.block_size - 1):
+            row_hidden = pre_injection[:, :, position : position + 1, :]
+            refined = model.refine(row_hidden, predecessor)
+            scores = torch.einsum(
+                "...h,...kh->...k", refined, candidate_embeds[:, :, position : position + 1]
+            ).float()
+            current = candidates[:, :, position : position + 1].gather(
+                dim=-1, index=scores.argmax(-1, keepdim=True)
+            )
+            tokens.append(current.reshape(1, -1))
+            predecessor = current.reshape(1, 1)
+        return {"token_ids": torch.cat(tokens, dim=1), "algorithm": "dspine"}
 
 
 class MLAEagleConsumer:

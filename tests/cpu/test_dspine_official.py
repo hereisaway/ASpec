@@ -79,11 +79,27 @@ def test_normalizer_accepts_bridge_aliases_and_defaults():
     bridge = official["dflash_config"]["selected_prefix_code_bridge"]
     bridge["code_size"] = bridge.pop("transfer_rank")
     bridge["head_topk"] = bridge.pop("top_k")
+    bridge["code_size"] = 6
+    bridge["head_topk"] = 9
     official["dflash_config"].pop("draft_block_causal")
+    official.pop("dspine_config")
     flat = normalize_official_dspine_config(official)
-    assert flat["dspine_config"]["transfer_rank"] == 8
-    assert flat["dspine_config"]["top_k"] == 4
+    assert flat["dspine_config"]["transfer_rank"] == 6
+    assert flat["dspine_config"]["top_k"] == 9
     assert flat["is_causal"] is True
+
+
+def test_normalizer_rejects_unsupported_published_semantics():
+    for key, value in (
+        ("draft_block_causal", False),
+        ("selected_prefix_feature_write_mode", "shared"),
+        ("selected_prefix_feature_writes", False),
+        ("selected_prefix_last_write_refine", False),
+    ):
+        official = _official_config()
+        official["dflash_config"][key] = value
+        with pytest.raises(ValueError, match=key):
+            normalize_official_dspine_config(official)
 
 
 def test_normalizer_rejects_non_dspine_layouts():
