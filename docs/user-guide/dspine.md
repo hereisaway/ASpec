@@ -46,6 +46,32 @@ SDPA/FA4/cuDNN training and whole-model compile fail closed at Plan time.
 - `DSpineTrainer` reuses the DFlash optimizer/checkpoint path and adds the
   accumulation-window replay described below.
 
+### Loss epilogue
+
+On SM90 CUDA BF16 logits, the full-vocabulary L1 term uses
+`aspec.models.ops.tiled_l1.tiled_l1_from_logits`, the same tiled FP32 epilogue
+used by DSpark. It stores normalization statistics and BF16 logits instead of
+materializing FP32 draft/teacher probability tensors, and reconstructs the
+backward probabilities from those statistics. CPU, non-BF16, non-SM90,
+non-contiguous and whole-model compile inputs keep the PyTorch softmax L1
+reference. `DSpineModel.l1_loss_backend` reports `tiled_fp32` or `torch`.
+`teacher_probs` is still materialized for the refinement candidate mass; a
+later increment can remove it.
+
+Loss-only benchmark on one H100 PCIe (128 blocks x 15 positions = 1920 rows,
+vocab 151936, five warmup and twenty measured iterations) via
+`python tools/performance/bench_dspine_l1.py --out dspine_l1_bench.json`:
+
+| Cell | Median | Peak extra |
+| --- | ---: | ---: |
+| PyTorch FP32 softmax L1 | 19.01 ms | 4.67 GB |
+| Tiled `tiled_l1_from_logits` | 2.42 ms | 0.58 GB |
+
+The fused loss and gradient norm matched the reference within `6.1e-8` and
+`6.3e-8` relative in that run. This isolates the L1 epilogue; it excludes the
+Draft backbone, Target inference, transport, optimizer, convergence, acceptance
+and serving throughput.
+
 ## Recipe and held-out observations
 
 The catalog recipe is `configs/recipes/dspine_qwen3_8b.yaml` (Qwen3-8B Target,
