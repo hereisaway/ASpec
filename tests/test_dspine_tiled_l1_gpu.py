@@ -115,3 +115,32 @@ def test_dspine_tiled_l1_matches_reference(monkeypatch):
             continue
         assert name in grads_ref, name
         _assert_gradient_close(param.grad, grads_ref[name], name)
+
+
+def test_tiled_l1_launches_on_tensor_device():
+    if torch.cuda.device_count() < 2:
+        pytest.skip("two GPUs are required for the non-current-device launch")
+    from aspec.models.ops.tiled_l1 import tiled_l1_from_logits
+
+    torch.cuda.set_device(0)
+    device = torch.device("cuda:1")
+    generator = torch.Generator(device=device).manual_seed(23)
+    draft = torch.randn(64, 4097, device=device, dtype=torch.bfloat16,
+                        generator=generator).requires_grad_(True)
+    teacher = torch.randn(64, 4097, device=device, dtype=torch.bfloat16,
+                          generator=generator)
+    weights = torch.rand(64, device=device, generator=generator) + 0.5
+
+    reference = (
+        (torch.softmax(draft.float(), -1) - torch.softmax(teacher.float(), -1))
+        .abs().sum(-1) * weights
+    ).sum()
+    reference.backward()
+    expected_grad = draft.grad.detach().clone()
+
+    draft_fused = draft.detach().clone().requires_grad_(True)
+    fused = (tiled_l1_from_logits(draft_fused, teacher) * weights).sum()
+    fused.backward()
+
+    torch.testing.assert_close(fused, reference, rtol=2e-3, atol=2e-3)
+    _assert_gradient_close(draft_fused.grad, expected_grad, "non-current-device draft")

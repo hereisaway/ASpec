@@ -78,6 +78,15 @@ def _fused_loss(draft, teacher, weights):
     return (tiled_l1_from_logits(draft, teacher) * weights).sum()
 
 
+def _gradient_fingerprint(loss_fn, inputs):
+    """Untimed loss and full logits-gradient fingerprint."""
+    draft, teacher, weights = inputs
+    draft = draft.detach().clone().requires_grad_(True)
+    loss = loss_fn(draft, teacher, weights)
+    loss.backward()
+    return loss.detach(), draft.grad.detach().clone()
+
+
 def _run_cell(name, args, inputs, loss_fn):
     draft, teacher, weights = inputs
     draft = draft.detach().clone().requires_grad_(True)
@@ -136,12 +145,18 @@ def main():
     by_cell = {result["cell"]: result for result in results}
     reference = by_cell["reference"]
     fused = by_cell["fused"]
-    loss_rel = abs(
-        fused["fingerprint"]["loss"] - reference["fingerprint"]["loss"]
-    ) / max(abs(reference["fingerprint"]["loss"]), 1e-12)
-    grad_rel = abs(
-        fused["fingerprint"]["grad_norm"] - reference["fingerprint"]["grad_norm"]
-    ) / max(reference["fingerprint"]["grad_norm"], 1e-12)
+    reference_loss, reference_grad = _gradient_fingerprint(_reference_loss, inputs)
+    fused_loss, fused_grad = _gradient_fingerprint(_fused_loss, inputs)
+    loss_rel = abs(float(fused_loss) - float(reference_loss)) / max(
+        abs(float(reference_loss)), 1e-12
+    )
+    grad_norm_rel = abs(
+        float(fused_grad.float().norm()) - float(reference_grad.float().norm())
+    ) / max(float(reference_grad.float().norm()), 1e-12)
+    grad_l2_rel = float(
+        (fused_grad.float() - reference_grad.float()).norm()
+        / reference_grad.float().norm().clamp_min(1e-12)
+    )
     saving_ms = reference["timing"]["median_ms"] - fused["timing"]["median_ms"]
     report = {
         "script": "tools/performance/bench_dspine_l1.py",
@@ -174,7 +189,8 @@ def main():
             "saving_ms": saving_ms,
             "speedup": reference["timing"]["median_ms"] / fused["timing"]["median_ms"],
             "loss_rel_delta": loss_rel,
-            "grad_norm_rel_delta": grad_rel,
+            "grad_norm_rel_delta": grad_norm_rel,
+            "grad_l2_rel_delta": grad_l2_rel,
         },
         "parity_tolerance": _PARITY_TOL,
     }
@@ -182,9 +198,9 @@ def main():
     print(text)
     with open(args.out, "w", encoding="utf-8") as handle:
         handle.write(text + "\n")
-    if not (loss_rel <= _PARITY_TOL and grad_rel <= _PARITY_TOL):
+    if not (loss_rel <= _PARITY_TOL and grad_l2_rel <= _PARITY_TOL):
         raise SystemExit(
-            f"fused loss/gradient fingerprint diverged beyond {_PARITY_TOL:g}; "
+            f"fused loss/full-gradient fingerprint diverged beyond {_PARITY_TOL:g}; "
             f"the timings in {args.out} do not describe the same objective"
         )
 

@@ -74,6 +74,22 @@ The fused loss and gradient norm matched the reference within `6.1e-8` and
 Draft backbone, Target inference, transport, optimizer, convergence, acceptance
 and serving throughput.
 
+A fixed-anchor A/B through the real DSpine loss path (FlexAttention, refinement
+enabled, 128 anchors x 15 positions, vocab 151936, reduced hidden width 64 and
+two layers for a fast loss-path comparison) via
+`python tools/performance/bench_dspine_loss.py --out dspine_loss_bench.json`
+on the same H100 PCIe and software versions as above measured:
+
+| Cell | Median | Peak extra |
+| --- | ---: | ---: |
+| PyTorch L1 path | 55.61 ms | 6.44 GB |
+| Tiled L1 path | 48.39 ms | 4.10 GB |
+
+The real path is about 1.15x faster and uses about 2.33 GB less peak extra;
+loss matched exactly and the full parameter-gradient relative L2 delta was
+`1.7e-4`. `teacher_probs` is still materialized for the refinement candidate
+mass in both cells, so this gain is smaller than the isolated L1-cell table.
+
 ## Recipe and held-out observations
 
 The catalog recipe is `configs/recipes/dspine_qwen3_8b.yaml` (Qwen3-8B Target,
