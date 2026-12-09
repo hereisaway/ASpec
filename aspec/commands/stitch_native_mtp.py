@@ -67,6 +67,10 @@ def stitch_native_mtp(*, target, draft, output):
         )
     if any(text.get(key) != exported_text.get(key) for key in compared_fields):
         raise ValueError("MTP export semantics disagree with the native verifier")
+    # Native MoE experts apply hidden_act without changing tensor shapes; a
+    # mismatch would pair trained tensors with the wrong activation config.
+    if text.get("hidden_act", "silu") != exported_text.get("hidden_act", "silu"):
+        raise ValueError("MTP export semantics disagree with the native verifier")
     weights = load_file(str(draft / "model.safetensors"))
     embedding_key = "model.language_model.embed_tokens.weight" if "text_config" in raw else "model.embed_tokens.weight"
     for name, key in (("model.embed_tokens.weight", embedding_key), ("lm_head.weight", "lm_head.weight")):
