@@ -20,7 +20,6 @@ from aspec.models.dflash import (
 )
 from aspec.models.ops.flex_attention import compile_friendly_create_block_mask
 from aspec.models.ops.loss import use_sm90_tiled_l1
-from aspec.models.ops.tiled_l1 import tiled_l1_from_logits
 
 
 def refinement_loss(
@@ -274,6 +273,10 @@ class DSpineModel(DFlashModel):
         # tiled L1 path avoids materializing draft_probs and its backward.
         teacher_probs = torch.softmax(teacher_logits.float(), dim=-1)
         if use_sm90_tiled_l1(draft_logits, teacher_logits):
+            # Keep the Triton-dependent import out of CPU-only installs, as
+            # DSpark does; the fallback must import and run without Triton.
+            from aspec.models.ops.tiled_l1 import tiled_l1_from_logits
+
             l1_per_token = tiled_l1_from_logits(draft_logits, teacher_logits)
             self.l1_loss_backend = "tiled_fp32"
         else:

@@ -60,7 +60,9 @@ later increment can remove it.
 
 Loss-only benchmark on one H100 PCIe (128 blocks x 15 positions = 1920 rows,
 vocab 151936, five warmup and twenty measured iterations) via
-`python tools/performance/bench_dspine_l1.py --out dspine_l1_bench.json`:
+`python tools/performance/bench_dspine_l1.py --out dspine_l1_bench.json`.
+The reported run used Python 3.11.18, CUDA 13.0, torch 2.13.0+cu130 and
+Triton 3.7.1 at source revision `5516fcb`:
 
 | Cell | Median | Peak extra |
 | --- | ---: | ---: |

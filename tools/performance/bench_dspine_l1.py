@@ -113,6 +113,7 @@ def _run_cell(name, args, inputs, loss_fn):
     return {
         "cell": name,
         "timing": _summary(times),
+        "raw_ms": times,
         "peak_extra_bytes": int(peak_extra),
         "fingerprint": {"loss": float(last_loss), "grad_norm": grad_norm},
     }
@@ -167,6 +168,7 @@ def main():
             "triton": getattr(sys.modules.get("triton"), "__version__", None),
             "python": sys.version.split()[0],
         },
+        "execution_order": [result["cell"] for result in results],
         "results": results,
         "derived": {
             "saving_ms": saving_ms,

@@ -16,6 +16,8 @@ if os.environ.get("ASPEC_RUN_GPU_INTEGRATION") != "1":
     pytest.skip("set ASPEC_RUN_GPU_INTEGRATION=1 for GPU integration", allow_module_level=True)
 if not torch.cuda.is_available():
     pytest.skip("CUDA is required", allow_module_level=True)
+if torch.cuda.get_device_capability(0) != (9, 0):
+    pytest.skip("tiled L1 parity requires an SM90 device", allow_module_level=True)
 pytest.importorskip("triton")
 
 import aspec.models.dspine as dspine_module  # noqa: E402
