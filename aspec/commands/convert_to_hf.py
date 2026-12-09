@@ -230,8 +230,26 @@ def _serving_config(raw_config: dict) -> dict:
 
     if raw_config.get("architectures") == ["NativeMTPDraftModel"]:
         native = json.loads(json.dumps(raw_config["native_config"]))
+        if native.get("model_type") == "qwen3_5_moe_text":
+            # SGLang's Qwen3_5ForCausalLMMTP is multimodal-aware and reads its
+            # RoPE/config from hf_text_config. A flat MoE config makes SGLang
+            # synthesize an empty text_config (rope_scaling={}), so export the
+            # same VLM wrapper shape as the Target. The wrapper's top-level
+            # model_type is the loader-facing qwen3_5_moe that
+            # is_qwen3_5_mtp_draft dispatches on, while the inner text config
+            # keeps qwen3_5_moe_text, which the Qwen3.5 MoE decoder layer needs.
+            native["architectures"] = ["Qwen3_5ForCausalLMMTP"]
+            native["mtp_num_hidden_layers"] = 1
+            native["num_nextn_predict_layers"] = 1
+            return {
+                "model_type": "qwen3_5_moe",
+                "architectures": ["Qwen3_5ForCausalLMMTP"],
+                "num_nextn_predict_layers": 1,
+                "text_config": native,
+            }
         native["architectures"] = ["Qwen3_5ForCausalLMMTP"]
         native["mtp_num_hidden_layers"] = 1
+        native["num_nextn_predict_layers"] = 1
         return native
     attention = resolve_draft_attention(raw_config)
     if attention["csa"] is not None:
@@ -332,7 +350,27 @@ def _checkpoint_training_contract(model_dir: Path, raw_config: dict) -> dict:
     if saved_ffn is None and current_ffn["ffn_type"] != "dense":
         raise ValueError("Export cannot verify legacy MoE routing without draft_config.json")
     if saved_ffn is not None and saved_ffn != current_ffn:
-        raise ValueError("Export FFN/routing policy conflicts with the checkpoint")
+        # PR2-era native MTP checkpoints recorded draft_ffn_policy=dense in
+        # meta.json before the native MoE structure existed, while their saved
+        # draft_config.json already carries the authoritative MoE predictor.
+        # Migrate only that exact case; every other disagreement stays closed.
+        legacy_native_moe = (
+            algorithm == "mtp"
+            and saved_ffn == {"ffn_type": "dense"}
+            and current_ffn["ffn_type"] == "native_mtp_moe"
+        )
+        if legacy_native_moe:
+            saved_config = model_dir.parent / "draft_config.json"
+            if saved_config.is_file():
+                authoritative = resolve_draft_structure(
+                    AutoDraftModelConfig.from_dict(
+                        json.loads(saved_config.read_text())
+                    ).to_dict()
+                )
+                if authoritative == current_ffn:
+                    saved_ffn = current_ffn
+        if saved_ffn != current_ffn:
+            raise ValueError("Export FFN/routing policy conflicts with the checkpoint")
     # A real run's snapshot records block size even for legacy checkpoints whose
     # standalone model config did not persist the training-only field.
     checkpoint_dir = model_dir.parent
@@ -392,7 +430,10 @@ def _draft_structure_manifest(raw_config: dict) -> dict:
                 "EAGLE" if algorithm == "mtp" else algorithm.upper()
             ),
             "required_patch_features": (
-                ["dflash_moe_v1"] if structure["ffn_type"] != "dense" else []
+                ["dflash_moe_v1"]
+                if structure["ffn_type"] in {"qwen3_moe", "ling_moe"}
+                and algorithm in {"dspark", "dflash", "dflash2", "domino", "jetspec"}
+                else []
             ),
             "validation": "required_per_artifact",
         },

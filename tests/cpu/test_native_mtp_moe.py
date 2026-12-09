@@ -359,3 +359,220 @@ def test_list_tensor_keys_reads_legacy_bin_metadata(tmp_path):
     torch.save({"a": torch.ones(2), "b": torch.zeros(3)},
                str(tmp_path / "pytorch_model.bin"))
     assert list_tensor_keys_from_pretrained(str(tmp_path)) == {"a", "b"}
+
+
+def test_native_moe_serving_config_targets_the_sglang_moe_mtp_draft():
+    from aspec.commands.convert_to_hf import _serving_config
+
+    raw = json.loads((ROOT / "aspec/config/qwen3_6_35b_a3b_mtp_draft_config.json").read_text())
+    config = AutoDraftModelConfig.from_dict(raw).to_dict()
+    serving = _serving_config(config)
+    assert serving["architectures"] == ["Qwen3_5ForCausalLMMTP"]
+    assert serving["model_type"] == "qwen3_5_moe"
+    assert serving["text_config"]["model_type"] == "qwen3_5_moe_text"
+    assert serving["text_config"]["num_experts"] == 256
+    assert serving["text_config"]["num_experts_per_tok"] == 8
+    assert serving["num_nextn_predict_layers"] == 1
+    assert serving["text_config"]["num_nextn_predict_layers"] == 1
+
+
+def test_native_moe_strict_export_roundtrip(tmp_path, monkeypatch):
+    from safetensors.torch import load_file
+
+    from aspec.training.checkpoint import load_initial_draft_weights
+    from tools import convert_to_hf
+
+    torch.manual_seed(93)
+    source = model()
+    original = source.state_dict_for_serving()
+    root = tmp_path / "iter_0000017"
+    (root / "model").mkdir(parents=True)
+    (root / "model/.metadata").touch()
+    (root / "draft_config.json").write_text(json.dumps(source.config.to_dict()))
+    monkeypatch.setattr(convert_to_hf, "_load_fsdp_state_dict", lambda _: {
+        "draft_model." + key: value for key, value in source.state_dict().items()
+    })
+    output = tmp_path / "export"
+    manifest = convert_to_hf.convert_checkpoint(input_dir=root, output_dir=output)
+    assert manifest["algorithm"] == "mtp"
+    assert manifest["model_type"] == "qwen3_5_moe"
+    assert manifest["draft_structure"]["loader_contract"]["speculative_algorithm"] == "EAGLE"
+    assert manifest["draft_structure"]["loader_contract"]["required_patch_features"] == []
+    config = json.loads((output / "config.json").read_text())
+    assert config["architectures"] == ["Qwen3_5ForCausalLMMTP"]
+    assert config["model_type"] == "qwen3_5_moe"
+    assert config["text_config"]["num_experts"] == 4
+    tensors = load_file(output / "model.safetensors")
+    assert set(tensors) == set(original)
+    assert len([k for k in tensors if k.startswith("mtp.")]) == 19
+    restored = model()
+    load_initial_draft_weights(restored, str(output))
+    for key, value in source.state_dict().items():
+        torch.testing.assert_close(restored.state_dict()[key], value, rtol=0, atol=0)
+
+
+def test_native_moe_stitch_replaces_only_mtp_and_rejects_wrong_binding(tmp_path, monkeypatch):
+    from safetensors.torch import load_file
+
+    from tools import convert_to_hf
+    from tools.stitch_native_mtp import stitch_native_mtp
+
+    torch.manual_seed(93)
+    draft = model()
+    target = tmp_path / "target"
+    target.mkdir()
+    native = native_config()
+    raw = {"model_type": "qwen3_5_moe", "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+           "text_config": native}
+    (target / "config.json").write_text(json.dumps(raw))
+    base = draft.state_dict_for_serving()
+    base["model.language_model.embed_tokens.weight"] = base.pop("model.embed_tokens.weight")
+    base["model.language_model.norm.weight"] = torch.randn(native["hidden_size"])
+    save_file(base, str(target / "model.safetensors"))
+    with torch.no_grad():
+        draft.fc.weight.add_(1)
+    checkpoint = tmp_path / "iter_0000002"
+    (checkpoint / "model").mkdir(parents=True)
+    (checkpoint / "model/.metadata").write_bytes(b"stub")
+    (checkpoint / "draft_config.json").write_text(json.dumps(draft.config.to_dict()))
+    monkeypatch.setattr(convert_to_hf, "_load_fsdp_state_dict", lambda _: {
+        "model_state.model.draft_model." + k: v for k, v in draft.state_dict().items()
+    })
+    asset = tmp_path / "asset"
+    convert_to_hf.convert_checkpoint(input_dir=checkpoint, output_dir=asset)
+    output = tmp_path / "stitched"
+    result = stitch_native_mtp(target=target, draft=asset, output=output)
+    assert len(result["replaced_tensors"]) == 19
+    assert result["duplicate_mtp_keys"] is False
+    tensors = {}
+    for filename in output.glob("*.safetensors"):
+        loaded = load_file(filename)
+        assert not tensors.keys() & loaded.keys()
+        tensors.update(loaded)
+    assert tensors.keys() == base.keys()
+    expected = draft.state_dict_for_serving()
+    for name, value in tensors.items():
+        torch.testing.assert_close(value, expected[name] if name.startswith("mtp.") else base[name], atol=0, rtol=0)
+    stitched_config = json.loads((output / "config.json").read_text())
+    assert stitched_config["text_config"]["model_type"] == "qwen3_5_moe_text"
+    base["lm_head.weight"] = base["lm_head.weight"] + 1
+    save_file(base, str(target / "model.safetensors"))
+    with pytest.raises(ValueError, match="shared embedding/head"):
+        stitch_native_mtp(target=target, draft=asset, output=tmp_path / "wrong")
+    assert not (tmp_path / "wrong").exists()
+
+
+def test_native_moe_stitch_rejects_wrong_expert_count(tmp_path, monkeypatch):
+    from tools import convert_to_hf
+    from tools.stitch_native_mtp import stitch_native_mtp
+
+    torch.manual_seed(93)
+    draft = model()
+    target = tmp_path / "target"
+    target.mkdir()
+    native = native_config()
+    raw = {"model_type": "qwen3_5_moe", "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+           "text_config": native}
+    (target / "config.json").write_text(json.dumps(raw))
+    base = draft.state_dict_for_serving()
+    base["model.language_model.embed_tokens.weight"] = base.pop("model.embed_tokens.weight")
+    base["model.language_model.norm.weight"] = torch.randn(native["hidden_size"])
+    save_file(base, str(target / "model.safetensors"))
+    checkpoint = tmp_path / "iter_0000002"
+    (checkpoint / "model").mkdir(parents=True)
+    (checkpoint / "model/.metadata").write_bytes(b"stub")
+    (checkpoint / "draft_config.json").write_text(json.dumps(draft.config.to_dict()))
+    monkeypatch.setattr(convert_to_hf, "_load_fsdp_state_dict", lambda _: {
+        "model_state.model.draft_model." + k: v for k, v in draft.state_dict().items()
+    })
+    asset = tmp_path / "asset"
+    convert_to_hf.convert_checkpoint(input_dir=checkpoint, output_dir=asset)
+    # Change the verifier's expert count after the export; stitch compares the
+    # MoE fields and must reject the disagreement.
+    raw["text_config"]["num_experts"] = 999
+    (target / "config.json").write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="semantics disagree"):
+        stitch_native_mtp(target=target, draft=asset, output=tmp_path / "wrong")
+    assert not (tmp_path / "wrong").exists()
+
+
+def test_native_moe_stitch_rejects_hidden_act_mismatch(tmp_path, monkeypatch):
+    from tools import convert_to_hf
+    from tools.stitch_native_mtp import stitch_native_mtp
+
+    torch.manual_seed(93)
+    draft = model()
+    target = tmp_path / "target"
+    target.mkdir()
+    native = native_config()
+    raw = {"model_type": "qwen3_5_moe", "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+           "text_config": native}
+    (target / "config.json").write_text(json.dumps(raw))
+    base = draft.state_dict_for_serving()
+    base["model.language_model.embed_tokens.weight"] = base.pop("model.embed_tokens.weight")
+    base["model.language_model.norm.weight"] = torch.randn(native["hidden_size"])
+    save_file(base, str(target / "model.safetensors"))
+    checkpoint = tmp_path / "iter_0000002"
+    (checkpoint / "model").mkdir(parents=True)
+    (checkpoint / "model/.metadata").write_bytes(b"stub")
+    (checkpoint / "draft_config.json").write_text(json.dumps(draft.config.to_dict()))
+    monkeypatch.setattr(convert_to_hf, "_load_fsdp_state_dict", lambda _: {
+        "model_state.model.draft_model." + k: v for k, v in draft.state_dict().items()
+    })
+    asset = tmp_path / "asset"
+    convert_to_hf.convert_checkpoint(input_dir=checkpoint, output_dir=asset)
+    raw["text_config"]["hidden_act"] = "gelu"
+    (target / "config.json").write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="semantics disagree"):
+        stitch_native_mtp(target=target, draft=asset, output=tmp_path / "wrong")
+    assert not (tmp_path / "wrong").exists()
+
+
+def test_native_moe_export_migrates_legacy_dense_ffn_policy(tmp_path, monkeypatch):
+    from aspec.config.draft_algorithm import draft_model_semantics
+    from tools import convert_to_hf
+
+    torch.manual_seed(93)
+    draft = model()
+    checkpoint = tmp_path / "iter_0000009"
+    (checkpoint / "model").mkdir(parents=True)
+    (checkpoint / "model/.metadata").write_bytes(b"stub")
+    (checkpoint / "draft_config.json").write_text(json.dumps(draft.config.to_dict()))
+    (checkpoint / "meta.json").write_text(json.dumps({
+        "training_topology": {
+            "draft_algorithm": "mtp",
+            "draft_ffn_policy": {"ffn_type": "dense"},
+            "draft_model_semantics": draft_model_semantics(draft.config.to_dict()),
+        },
+    }))
+    monkeypatch.setattr(convert_to_hf, "_load_fsdp_state_dict", lambda _: {
+        "draft_model." + key: value for key, value in draft.state_dict().items()
+    })
+    output = tmp_path / "export"
+    convert_to_hf.convert_checkpoint(input_dir=checkpoint, output_dir=output)
+    config = json.loads((output / "config.json").read_text())
+    assert config["text_config"]["num_experts"] == 4
+
+
+def test_native_moe_export_rejects_a_genuine_routing_conflict(tmp_path, monkeypatch):
+    from tools import convert_to_hf
+
+    torch.manual_seed(93)
+    draft = model()
+    checkpoint = tmp_path / "iter_0000009"
+    (checkpoint / "model").mkdir(parents=True)
+    (checkpoint / "model/.metadata").write_bytes(b"stub")
+    (checkpoint / "draft_config.json").write_text(json.dumps(draft.config.to_dict()))
+    (checkpoint / "meta.json").write_text(json.dumps({
+        "training_topology": {
+            "draft_algorithm": "mtp",
+            "draft_ffn_policy": {"ffn_type": "qwen3_moe", "num_experts": 8,
+                                 "num_experts_per_tok": 2, "moe_intermediate_size": 8,
+                                 "norm_topk_prob": True, "router_aux_loss_coef": 0.001},
+        },
+    }))
+    monkeypatch.setattr(convert_to_hf, "_load_fsdp_state_dict", lambda _: {
+        "draft_model." + key: value for key, value in draft.state_dict().items()
+    })
+    with pytest.raises(ValueError, match="FFN/routing policy conflicts"):
+        convert_to_hf.convert_checkpoint(input_dir=checkpoint, output_dir=tmp_path / "export")

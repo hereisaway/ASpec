@@ -178,8 +178,10 @@ Use the normal CLI and [recovery workflow](training.md). The Dense predictor sup
 and an independently validated FA4 packed path with CP when there are enough Draft GPUs and the
 geometry is compatible. The Qwen3.6 MoE recipe is SDPA CP1 only: FA4 backward with this
 predictor's `head_dim=256` fails on SM100 with the pinned flash-attn-4, and planning rejects that
-combination. Dense export/stitch preserves the shared Target bindings; MoE export/stitch remains
-a follow-up:
+combination. Export/stitch preserves the shared Target bindings for both Dense and Qwen3.6 MoE
+predictors; the MoE draft config uses the loader-facing `model_type=qwen3_5_moe` and
+`Qwen3_5ForCausalLMMTP` architecture that SGLang dispatches on. Real decode acceptance is a
+separate bounded check and is not claimed by the asset contract:
 
 ```bash
 python -m tools.convert_to_hf --input-dir /path/to/complete/iter_checkpoint \
