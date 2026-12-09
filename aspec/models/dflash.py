@@ -516,6 +516,14 @@ class DFlashModel(nn.Module):
         """Algorithm-specific additional per-position metrics for evaluation."""
         return {}
 
+    def _ce_per_token(
+        self,
+        flat_logits: torch.Tensor,
+        flat_targets: torch.Tensor,
+    ) -> torch.Tensor:
+        """Per-token CE hook for algorithm-specific fused epilogues."""
+        return F.cross_entropy(flat_logits, flat_targets, reduction="none")
+
     def _training_loss(
         self,
         *,
@@ -540,7 +548,7 @@ class DFlashModel(nn.Module):
         vocab_size = logits.size(-1)
         flat_logits = logits.view(-1, vocab_size)
         flat_targets = target_ids.view(-1)
-        ce_per_token = F.cross_entropy(flat_logits, flat_targets, reduction="none")
+        ce_per_token = self._ce_per_token(flat_logits, flat_targets)
 
         loss_per_token = self.ce_loss_alpha * ce_per_token
         if self.uses_target_distribution:

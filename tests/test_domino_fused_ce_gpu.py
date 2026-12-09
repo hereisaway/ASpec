@@ -1,0 +1,260 @@
+# Copyright 2026 Ant Group Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+"""GPU parity and edge cases for the from-logits fused CE used by Domino.
+
+Run with ``ASPEC_RUN_GPU_INTEGRATION=1`` on a CUDA device.  The reference is
+Torch's BF16 cross-entropy over the same logits.
+"""
+
+import os
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+if os.environ.get("ASPEC_RUN_GPU_INTEGRATION") != "1":
+    pytest.skip("set ASPEC_RUN_GPU_INTEGRATION=1 for GPU integration", allow_module_level=True)
+if not torch.cuda.is_available():
+    pytest.skip("CUDA is required", allow_module_level=True)
+pytest.importorskip("triton")
+
+import aspec.models.domino as domino_module  # noqa: E402
+from aspec.models.domino import DominoModel  # noqa: E402
+from aspec.models.draft.domino import DominoConfig, DominoDraftModel  # noqa: E402
+from aspec.models.ops.fused_ce import ce_from_logits, use_fused_ce  # noqa: E402
+
+
+def _tensors(rows, vocab, seed=0, scale=1.0):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    logits = torch.randn(rows, vocab, device="cuda", dtype=torch.bfloat16,
+                         generator=generator) * scale
+    targets = torch.randint(0, vocab, (rows,), device="cuda", generator=generator)
+    return logits, targets
+
+
+def _reference(logits, targets):
+    logits_f32 = logits.float()
+    return (F.cross_entropy(logits_f32, targets, reduction="none"),
+            (logits_f32.argmax(-1) == targets).float())
+
+
+def _assert_gradient_close(actual, expected, name):
+    assert torch.isfinite(actual).all(), f"{name} has non-finite values"
+    error = ((actual.float() - expected.float()).norm()
+             / expected.float().norm().clamp_min(1e-6))
+    assert error < 2e-2, f"{name} relative norm error {error.item():.4f}"
+    scale = expected.float().abs().max().clamp_min(1e-8)
+    max_abs = (actual.float() - expected.float()).abs().max()
+    assert max_abs <= 2e-2 * scale, (
+        f"{name} max abs error {max_abs.item():.6f} exceeds 2% of scale "
+        f"{scale.item():.6f}"
+    )
+
+
+@pytest.mark.parametrize("vocab,rows", [(4097, 64), (16385, 65), (151936, 64)])
+def test_ce_matches_torch(vocab, rows):
+    logits, targets = _tensors(rows, vocab, seed=vocab + rows)
+    assert use_fused_ce(logits, targets)
+    nll, hits = ce_from_logits(logits, targets)
+    ref_nll, ref_hits = _reference(logits, targets)
+    torch.testing.assert_close(nll, ref_nll, rtol=1e-4, atol=1e-5)
+    assert torch.equal(hits, ref_hits)
+
+
+@pytest.mark.parametrize("vocab", [3, 127, 4097, 16385])
+def test_vocab_not_divisible_by_block(vocab):
+    logits, targets = _tensors(65, vocab, seed=vocab)
+    if logits.shape[0] < 64:
+        pytest.skip("fused CE requires at least 64 rows")
+    nll, hits = ce_from_logits(logits, targets)
+    ref_nll, ref_hits = _reference(logits, targets)
+    torch.testing.assert_close(nll, ref_nll, rtol=1e-4, atol=1e-5)
+    assert torch.equal(hits, ref_hits)
+
+
+def test_gradient_matches_torch():
+    logits, targets = _tensors(64, 4097, seed=11)
+    logits_ref = logits.detach().clone().requires_grad_(True)
+    logits_fused = logits.detach().clone().requires_grad_(True)
+    weights = torch.rand(64, device="cuda", dtype=torch.float32) + 0.5
+
+    ref_nll, _ = _reference(logits_ref, targets)
+    (ref_nll * weights).sum().backward()
+    fused_nll, _ = ce_from_logits(logits_fused, targets)
+    (fused_nll * weights).sum().backward()
+
+    torch.testing.assert_close(fused_nll, ref_nll, rtol=1e-4, atol=1e-5)
+    _assert_gradient_close(logits_fused.grad, logits_ref.grad, "logits")
+
+
+def test_large_logits_are_finite():
+    logits, targets = _tensors(64, 4097, seed=13, scale=100.0)
+    nll, _ = ce_from_logits(logits, targets)
+    ref_nll, _ = _reference(logits, targets)
+    assert torch.isfinite(nll).all()
+    torch.testing.assert_close(nll, ref_nll, rtol=5e-3, atol=5e-2)
+
+
+def test_nan_row_propagates():
+    logits, targets = _tensors(2, 4097, seed=17)
+    logits[0, 31] = float("nan")
+    # The op requires 64 rows; pad the batch and keep the NaN row observable.
+    pad_logits = torch.zeros(64, 4097, device="cuda", dtype=torch.bfloat16)
+    pad_targets = torch.zeros(64, device="cuda", dtype=torch.int64)
+    pad_logits[:2] = logits
+    pad_targets[:2] = targets
+    pad_targets[0] = 31
+    nll, hits = ce_from_logits(pad_logits, pad_targets)
+    ref_nll, ref_hits = _reference(pad_logits, pad_targets)
+    assert torch.isnan(nll[0])
+    assert hits[0].item() == 1
+    assert torch.equal(hits, ref_hits)
+    torch.testing.assert_close(nll[1:], ref_nll[1:], rtol=1e-4, atol=1e-5)
+
+
+def test_nan_in_final_partial_tile_propagates_through_row():
+    logits = torch.zeros(64, 4097, device="cuda", dtype=torch.bfloat16)
+    logits[0, -1] = float("nan")
+    targets = torch.zeros(64, device="cuda", dtype=torch.int64)
+
+    logits_ref = logits.detach().clone().requires_grad_(True)
+    ref_nll = F.cross_entropy(logits_ref.float(), targets, reduction="none")
+    ref_nll.sum().backward()
+
+    logits_fused = logits.detach().clone().requires_grad_(True)
+    nll, _ = ce_from_logits(logits_fused, targets)
+    nll.sum().backward()
+
+    assert torch.isnan(nll[0])
+    assert torch.isnan(ref_nll[0])
+    # The NaN is in a final partial tile whose max is -inf; PyTorch still
+    # propagates it through the whole row, so every gradient there is NaN.
+    assert torch.isnan(logits_fused.grad[0]).all()
+    assert torch.isnan(logits_ref.grad[0]).all()
+    torch.testing.assert_close(nll[1:], ref_nll[1:], rtol=1e-4, atol=1e-5)
+
+
+def test_all_negative_inf_row_propagates_nan():
+    logits = torch.full((64, 4097), float("-inf"), device="cuda",
+                        dtype=torch.bfloat16)
+    targets = torch.zeros(64, device="cuda", dtype=torch.int64)
+    nll, _ = ce_from_logits(logits, targets)
+    assert torch.isnan(nll).all()
+
+
+def test_non_contiguous_logits_fall_back():
+    logits = torch.randn(64, 8194, device="cuda", dtype=torch.bfloat16)[:, ::2]
+    targets = torch.zeros(64, device="cuda", dtype=torch.int64)
+    assert not use_fused_ce(logits, targets)
+    with pytest.raises(ValueError):
+        ce_from_logits(logits, targets)
+
+
+def _make_domino_model(lambda_base=0.3):
+    config = DominoConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        vocab_size=4097,
+        num_target_layers=1,
+        target_hidden_size=32,
+        target_num_hidden_layers=4,
+        target_layer_ids=[1],
+        mask_token_id=4096,
+        max_position_embeddings=128,
+        block_size=8,
+        rms_norm_eps=1e-6,
+        emb_dim=6,
+        gru_hidden_dim=8,
+        shift_label=True,
+        pure_draft_prefix_len=1,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(17)
+        draft = DominoDraftModel(config)
+        draft.embed_tokens.requires_grad_(False)
+    return DominoModel(
+        draft,
+        block_size=config.block_size,
+        num_anchors=8,
+        attention_backend="sdpa",
+        loss_decay_gamma=0.0,
+        lambda_base=lambda_base,
+    )
+
+
+def _make_domino_inputs():
+    generator = torch.Generator(device="cuda").manual_seed(31)
+    input_ids = torch.arange(1, 33, device="cuda").reshape(1, 32)
+    return {
+        "input_ids": input_ids,
+        "hidden_states_list": torch.randn(
+            1, 32, 32, device="cuda", dtype=torch.bfloat16, generator=generator),
+        "loss_mask": torch.ones_like(input_ids),
+        "lm_head_weight": torch.randn(
+            4097, 32, device="cuda", dtype=torch.bfloat16, generator=generator),
+        "last_hidden_states": torch.randn(
+            1, 32, 32, device="cuda", dtype=torch.bfloat16, generator=generator),
+        "injected_anchors": torch.tensor(
+            [[2, 5, 8, 11, 14, 17, 20, 23]], device="cuda"),
+        "injected_keep_mask": torch.ones(
+            1, 8, dtype=torch.bool, device="cuda"),
+    }
+
+
+def _run_dispatch_comparison(model, inputs, monkeypatch):
+    real_use = domino_module.use_fused_ce
+    real_ce = domino_module.ce_from_logits
+
+    monkeypatch.setattr(domino_module, "use_fused_ce", lambda *_: False)
+    loss_ref, *_ = model(**inputs)
+    loss_ref.backward()
+    grads_ref = {
+        name: param.grad.detach().clone()
+        for name, param in model.named_parameters()
+        if param.grad is not None
+    }
+    model.zero_grad(set_to_none=True)
+
+    calls = []
+
+    def counted_ce(logits, targets):
+        calls.append(1)
+        return real_ce(logits, targets)
+
+    # Restore the real predicate; the count proves both corrected and
+    # backbone branches actually took the fused path.
+    monkeypatch.setattr(domino_module, "use_fused_ce", real_use)
+    monkeypatch.setattr(domino_module, "ce_from_logits", counted_ce)
+    loss_fused, *_ = model(**inputs)
+    loss_fused.backward()
+
+    assert len(calls) == 2
+    torch.testing.assert_close(loss_fused, loss_ref, rtol=2e-2, atol=2e-3)
+    for name, param in model.named_parameters():
+        if param.grad is None:
+            assert name not in grads_ref
+            continue
+        assert name in grads_ref, name
+        _assert_gradient_close(param.grad, grads_ref[name], name)
+
+
+def test_domino_dispatch_matches_reference(monkeypatch):
+    model = _make_domino_model().to(device="cuda")
+    inputs = _make_domino_inputs()
+    model.train()
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        _run_dispatch_comparison(model, inputs, monkeypatch)
+
+
+@pytest.mark.parametrize("lambda_base", [0.0, 0.3, 1.0])
+def test_domino_bf16_dispatch_matches_reference(monkeypatch, lambda_base):
+    model = _make_domino_model(lambda_base=lambda_base).to(
+        device="cuda", dtype=torch.bfloat16)
+    inputs = _make_domino_inputs()
+    model.train()
+    _run_dispatch_comparison(model, inputs, monkeypatch)
