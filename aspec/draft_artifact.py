@@ -418,6 +418,98 @@ class JetSpecConsumer:
         return {"token_ids": token_ids, "algorithm": "jetspec"}
 
 
+class DSpineConsumer:
+    """One DSpine block from verifier features and the frozen Target head.
+
+    The backbone runs block-parallel with a causal block mask, then the draft's
+    own top-k shortlist is rescored with the exact last-write refinement. The
+    caller owns verification/acceptance; no Target teacher distribution is used.
+    """
+
+    def __init__(self, draft_model, *, block_size):
+        self.model = draft_model.eval()
+        self.algorithm = resolve_draft_algorithm(draft_model.config.to_dict())
+        if self.algorithm != "dspine":
+            raise ValueError("DSpineConsumer requires a DSpine asset")
+        self.config = draft_model.config
+        if type(block_size) is not int or block_size < 2:
+            raise ValueError("block_size must be an integer >= 2")
+        if self.config.block_size != block_size:
+            raise ValueError("Proposal block size disagrees with the trained asset")
+        if getattr(self.config, "is_causal", None) is not True:
+            raise ValueError("DSpineConsumer requires a causal DSpine asset")
+        if not bool(draft_model.transfer_ready):
+            raise ValueError("DSpine asset has an uninitialized transfer space")
+        self.block_size = block_size
+        self.top_k = int(draft_model.dspine_config.top_k)
+
+    @torch.no_grad()
+    def propose(self, input_ids, target_features, *, lm_head_weight):
+        """IDs/features describe one known prefix, including its last anchor token.
+
+        Returns ``(block_size - 1)`` refined proposal tokens for the block after
+        the prefix, mirroring the training path's anchor + proposal layout.
+        """
+        from aspec.models.dflash import _create_dflash_dense_mask
+
+        if input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.shape[1] < 1:
+            raise ValueError("DSpine proposal consumes one nonempty prefix")
+        length = input_ids.shape[1]
+        config = self.config
+        width = config.target_hidden_size * config.num_target_layers
+        if target_features.shape != (1, length, width):
+            raise ValueError("Target features must match the asset's ordered layers and prefix")
+        if lm_head_weight.shape != (config.vocab_size, config.hidden_size):
+            raise ValueError("Frozen Target output head shape does not match the Draft")
+        if input_ids.device != target_features.device or input_ids.device != lm_head_weight.device:
+            raise ValueError("Proposal IDs, features and output head must share a device")
+        if length + self.block_size > config.max_position_embeddings:
+            raise ValueError("Proposal exceeds the artifact's supported position range")
+
+        model = self.model
+        bs = self.block_size
+        device = input_ids.device
+        anchor = torch.tensor([[length - 1]], device=device, dtype=torch.long)
+        keep = torch.ones_like(anchor, dtype=torch.bool)
+
+        # Labels for the single block: anchor token followed by the known prefix
+        # tail padded with the mask token. Only the first proposal position is
+        # consumed; causal masks prevent later rows from affecting it.
+        labels = torch.full((1, 1, bs), config.mask_token_id, dtype=torch.long, device=device)
+        labels[0, 0, 0] = input_ids[0, -1]
+
+        noise_ids = torch.full((1, bs), config.mask_token_id, dtype=torch.long, device=device)
+        noise_ids[0, 0] = input_ids[0, -1]
+        noise = model.embed_tokens(noise_ids)
+
+        context_feature = model.extract_context_feature(target_features)
+        offsets = torch.arange(bs, device=device).view(1, 1, -1)
+        draft_pos = (anchor.unsqueeze(-1) + offsets).view(1, bs)
+        context_pos = torch.arange(length, device=device).unsqueeze(0)
+        dense_mask = _create_dflash_dense_mask(
+            anchor, keep, length, bs, is_causal=True,
+        )
+        output = model(
+            context_feature=context_feature,
+            draft_position_ids=draft_pos,
+            context_position_ids=context_pos,
+            draft_attention_mask=dense_mask,
+            noise_embedding=noise,
+            block_token_ids=labels,
+        )
+        hidden = output.hidden_states  # (1, 1, bs, D)
+        pre_injection = output.pre_injection[..., 1:, :]  # (1, 1, bs-1, D)
+        draft_logits = F.linear(hidden[..., 1:, :], lm_head_weight)
+        candidates = torch.topk(draft_logits, self.top_k, dim=-1).indices
+        predecessors = labels[..., :-1]
+        refined = model.refine(pre_injection, predecessors)
+        candidate_embeds = F.embedding(candidates, lm_head_weight)
+        scores = torch.einsum("...h,...kh->...k", refined, candidate_embeds).float()
+        best = scores.argmax(-1, keepdim=True)
+        tokens = candidates.gather(dim=-1, index=best).reshape(1, -1)
+        return {"token_ids": tokens, "algorithm": "dspine"}
+
+
 class MLAEagleConsumer:
     """Greedy recurrent MLA proposals with an owner-local materialized KV cache.
 

@@ -322,7 +322,7 @@ def test_long_capacity_samples_target_and_draft_allocations(tmp_path, monkeypatc
     assert set(selected.split(",")) == set(map(str, range(8)))
 
 
-def test_dspine_acceptance_marks_native_export_pending(tmp_path, monkeypatch):
+def test_dspine_acceptance_exports_native_asset(tmp_path, monkeypatch):
     from unittest.mock import Mock
 
     from aspec.commands import recipes as command_module
@@ -338,9 +338,8 @@ def test_dspine_acceptance_marks_native_export_pending(tmp_path, monkeypatch):
     )
     result = json.loads((output / "acceptance.json").read_text())
     assert result["status"] == "passed"
-    assert result["native_export"]["status"] == "pending"
-    assert "follow-up" in result["native_export"]["reason"]
-    export.assert_not_called()
+    assert result["native_export"]["status"] == "passed"
+    export.assert_called_once()
 
 
 def test_native_export_status_reflects_roundtrip_outcome(tmp_path, monkeypatch):

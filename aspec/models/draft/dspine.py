@@ -127,6 +127,124 @@ class DSpineConfig(DFlashConfig):
         self.dspine_config = asdict(options)
 
 
+def normalize_official_dspine_config(raw: dict) -> dict:
+    """Translate the published DSpine config layout into ASpec's flat layout.
+
+    The reference checkpoint publishes ``architectures=["DFlashDraftModel"]``,
+    ``model_type="qwen3"`` and nests DSpine fields under ``dflash_config`` with a
+    ``selected_prefix_code_bridge`` discriminator. In that layout
+    ``num_target_layers`` is the Target decoder depth, while ASpec's flat config
+    uses it as the number of captured feature layers. The bridge's injection and
+    training options are lifted into the flat ``dspine_config`` dictionary.
+    """
+    raw = dict(raw)
+    nested = raw.pop("dflash_config", None)
+    if not isinstance(nested, dict) or "selected_prefix_code_bridge" not in nested:
+        raise ValueError("Not an official DSpine draft config")
+    bridge = nested.get("selected_prefix_code_bridge") or {}
+    if not isinstance(bridge, dict):
+        raise ValueError("Official DSpine config has an invalid selected_prefix_code_bridge")
+
+    layer_ids = nested.get("target_layer_ids", raw.get("target_layer_ids"))
+    if not isinstance(layer_ids, list) or not layer_ids:
+        raise ValueError("Official DSpine config requires target_layer_ids")
+    target_depth = raw.get("num_target_layers")
+    if isinstance(target_depth, bool) or not isinstance(target_depth, int) or target_depth < 1:
+        raise ValueError("Official DSpine config requires the Target decoder depth")
+
+    raw["architectures"] = ["DSpineDraftModel"]
+    raw["model_type"] = "dspine"
+    raw["is_causal"] = True
+    raw["block_size"] = nested.get("draft_block_size", raw.get("block_size", 16))
+    for key in ("mask_token_id", "target_layer_ids", "target_hidden_size"):
+        value = nested.get(key, raw.get(key))
+        if value is not None:
+            raw[key] = value
+    raw["target_layer_ids"] = layer_ids
+    raw["num_target_layers"] = len(layer_ids)
+    raw["target_num_hidden_layers"] = target_depth
+
+    options = dict(raw.get("dspine_config") or {})
+    option_keys = (
+        "transfer_rank",
+        "message_size",
+        "top_k",
+        "ce_weight",
+        "alignment_weight",
+        "alignment_warmup_steps",
+        "replacement_layers",
+        "replacement_probability",
+        "replacement_hold_ratio",
+        "replacement_end_ratio",
+        "candidate_mass_threshold",
+    )
+    for key in option_keys:
+        if key in bridge:
+            options[key] = bridge[key]
+        elif key in nested:
+            options[key] = nested[key]
+    for alias, key in (
+        ("code_size", "transfer_rank"),
+        ("rank", "transfer_rank"),
+        ("head_topk", "top_k"),
+    ):
+        if alias in bridge and key not in options:
+            options[key] = bridge[alias]
+    raw["dspine_config"] = options
+    raw.pop("auto_map", None)
+    raw.pop("max_window_layers", None)
+    return raw
+
+
+def official_dspine_config(raw: dict) -> dict:
+    """Translate ASpec's flat DSpine config into the published HF layout."""
+    from aspec.config.draft_algorithm import resolve_draft_algorithm
+
+    raw = dict(raw)
+    if resolve_draft_algorithm(raw) != "dspine":
+        raise ValueError("Not an ASpec DSpine draft config")
+    target_depth = raw.get("target_num_hidden_layers")
+    layer_ids = raw.get("target_layer_ids")
+    if isinstance(target_depth, bool) or not isinstance(target_depth, int) or target_depth < 1:
+        raise ValueError("DSpine export requires the Target decoder depth")
+    if not isinstance(layer_ids, list) or not layer_ids:
+        raise ValueError("DSpine export requires target_layer_ids")
+
+    options = raw.get("dspine_config") or {}
+    option_keys = (
+        "transfer_rank",
+        "message_size",
+        "top_k",
+        "ce_weight",
+        "alignment_weight",
+        "alignment_warmup_steps",
+        "replacement_layers",
+        "replacement_probability",
+        "replacement_hold_ratio",
+        "replacement_end_ratio",
+        "candidate_mass_threshold",
+    )
+    nested = {
+        "selected_prefix_code_bridge": {
+            key: options[key] for key in option_keys if key in options
+        },
+        "draft_block_size": raw.get("block_size", 16),
+        "draft_block_causal": True,
+        "selected_prefix_feature_layers": list(layer_ids),
+        "selected_prefix_feature_write_mode": "independent",
+        "selected_prefix_feature_writes": True,
+        "selected_prefix_last_write_refine": True,
+        "code_bridge_second_pass": True,
+        "target_layer_ids": list(layer_ids),
+    }
+    raw["architectures"] = ["DFlashDraftModel"]
+    raw["model_type"] = "qwen3"
+    raw["num_target_layers"] = target_depth
+    raw["dflash_config"] = nested
+    raw.pop("auto_map", None)
+    return raw
+
+
 class DSpineOutput(NamedTuple):
     hidden_states: torch.Tensor
     pre_injection: torch.Tensor

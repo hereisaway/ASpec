@@ -55,6 +55,10 @@ def normalize_published_draft_config(raw: dict) -> dict:
         from aspec.models.draft.domino import normalize_official_domino_config
 
         return normalize_official_domino_config(raw)
+    if "selected_prefix_code_bridge" in nested:
+        from aspec.models.draft.dspine import normalize_official_dspine_config
+
+        return normalize_official_dspine_config(raw)
     if nested.get("causal_head") is True:
         from aspec.models.draft.jetspec import normalize_official_jetspec_config
 

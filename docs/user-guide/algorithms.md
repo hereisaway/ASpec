@@ -92,7 +92,11 @@ config. The catalog recipe trains from `configs/recipes/dspine_qwen3_8b.yaml`;
 held-out evaluation reports the backbone, refinement and alignment components,
 per-position backbone observations and both backbone/refinement accuracy.
 `tools/validation/dspine_one_step_parity.py` writes a fixed-anchor one-step
-report for a bounded comparison. Export, consumer/acceptance validation and a
+report for a bounded comparison. Native `--format aspec` export strictly reloads
+the transfer codes, readouts and injection weights; the published
+`dflash_config.selected_prefix_code_bridge` layout maps to and from ASpec's flat
+`dspine_config`. `DSpineConsumer` produces one refined block from Target features
+and the borrowed output head. SGLang serving export, decode acceptance and a
 bounded SpecForge loss-curve comparison remain pending.
 
 ## EAGLE4: two stages

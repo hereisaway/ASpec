@@ -223,10 +223,16 @@ def _serving_config(raw_config: dict) -> dict:
         config["is_causal"] = True
         return config
 
+    if raw_config.get("architectures") == ["DSpineDraftModel"]:
+        raise NotImplementedError(
+            "DSpine uses the published selected_prefix_code_bridge and a serving-specific "
+            "candidate sampler; use --format aspec for native export")
+
     if raw_config.get("architectures") == ["MedusaDraftModel"]:
         raise NotImplementedError(
             "Medusa heads require native --format aspec export; "
             "SGLang has no verified candidate-tree Medusa loader")
+
 
     if raw_config.get("architectures") == ["NativeMTPDraftModel"]:
         native = json.loads(json.dumps(raw_config["native_config"]))
@@ -319,6 +325,7 @@ def _checkpoint_training_contract(model_dir: Path, raw_config: dict) -> dict:
     algorithm = resolve_draft_algorithm(raw_config)
     family = ("DSpark" if algorithm == "dspark" else
               "Domino" if algorithm == "domino" else
+              "DSpine" if algorithm == "dspine" else
               "JetSpec" if algorithm == "jetspec" else "DFlash")
     if algorithm == "dflash2":
         raw_config = AutoDraftModelConfig.from_dict(raw_config).to_dict()
@@ -331,7 +338,7 @@ def _checkpoint_training_contract(model_dir: Path, raw_config: dict) -> dict:
             raise ValueError("Export algorithm conflicts with the checkpoint algorithm")
         if topology.get("training_objective") is not None:
             contract["objective"] = topology["training_objective"]
-            if algorithm in {"dspark", "dflash", "dflash2", "domino", "jetspec"} and "block_size" in contract["objective"]:
+            if algorithm in {"dspark", "dflash", "dflash2", "domino", "jetspec", "dspine"} and "block_size" in contract["objective"]:
                 contract["block_size"] = contract["objective"]["block_size"]
         if algorithm == "eagle4":
             from aspec.config.eagle4 import eagle4_training_policy
@@ -374,7 +381,7 @@ def _checkpoint_training_contract(model_dir: Path, raw_config: dict) -> dict:
     # A real run's snapshot records block size even for legacy checkpoints whose
     # standalone model config did not persist the training-only field.
     checkpoint_dir = model_dir.parent
-    if algorithm in {"dspark", "dflash", "dflash2", "domino", "jetspec"} and checkpoint_dir.parent.name == "checkpoints":
+    if algorithm in {"dspark", "dflash", "dflash2", "domino", "jetspec", "dspine"} and checkpoint_dir.parent.name == "checkpoints":
         snapshot = checkpoint_dir.parent.parent / "config.yaml"
         if snapshot.is_file():
             from omegaconf import OmegaConf
@@ -389,7 +396,7 @@ def _checkpoint_training_contract(model_dir: Path, raw_config: dict) -> dict:
             if declared is not None and declared != size:
                 raise ValueError("Export block_size conflicts with the training snapshot")
             contract["block_size"] = size
-    if algorithm in {"dspark", "dflash", "dflash2", "domino", "jetspec"}:
+    if algorithm in {"dspark", "dflash", "dflash2", "domino", "jetspec", "dspine"}:
         size = contract.get("block_size", raw_config.get("block_size"))
         if size is not None:
             if type(size) is not int or size < 2:
@@ -593,8 +600,10 @@ def convert_checkpoint(
         block_proposal = algorithm in {"dspark", "dflash"} and not raw_config.get("mtp_conditioning")
         domino_proposal = algorithm == "domino" and not raw_config.get("mtp_conditioning")
         jetspec_proposal = algorithm == "jetspec" and not raw_config.get("mtp_conditioning")
+        dspine_proposal = algorithm == "dspine" and not raw_config.get("mtp_conditioning")
         mla_proposal = raw_config.get("architectures") == ["Eagle3DeepseekV2ForCausalLM"]
         proposal = ("aspec.draft_artifact.MLAEagleConsumer" if mla_proposal else
+                    "aspec.draft_artifact.DSpineConsumer" if dspine_proposal else
                     "aspec.draft_artifact.DominoConsumer" if domino_proposal else
                     "aspec.draft_artifact.JetSpecConsumer" if jetspec_proposal else
                     "aspec.draft_artifact.BlockDraftConsumer" if block_proposal else None)
@@ -608,7 +617,7 @@ def convert_checkpoint(
                 "heads-only asset; strict reload and per-head held-out metrics; "
                 "no candidate-tree acceptance" if algorithm == "medusa" else
                 "asset loading and weights-only warmstart; no native proposal component"),
-            "borrowed_tensors": (["Target output head"] if algorithm in {"dspark", "dflash", "domino", "jetspec"} else []),
+            "borrowed_tensors": (["Target output head"] if algorithm in {"dspark", "dflash", "domino", "jetspec", "dspine"} else []),
         }
     (output_dir / "export_manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
