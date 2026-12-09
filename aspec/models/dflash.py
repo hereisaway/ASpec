@@ -524,6 +524,14 @@ class DFlashModel(nn.Module):
         """Per-token CE hook for algorithm-specific fused epilogues."""
         return F.cross_entropy(flat_logits, flat_targets, reduction="none")
 
+    def _accuracy_correct(
+        self,
+        flat_logits: torch.Tensor,
+        flat_targets: torch.Tensor,
+    ) -> torch.Tensor:
+        """Per-token correctness hook for algorithm-specific fused epilogues."""
+        return torch.argmax(flat_logits, dim=-1) == flat_targets
+
     def _training_loss(
         self,
         *,
@@ -1388,8 +1396,9 @@ class DFlashModel(nn.Module):
 
         # 10. Accuracy (using binary mask without decay)
         with torch.no_grad():
-            pred_ids = torch.argmax(flat_logits, dim=-1)
-            correct = (pred_ids == flat_targets) & (binary_eval_mask > 0.5)
+            correct = self._accuracy_correct(flat_logits, flat_targets) & (
+                binary_eval_mask > 0.5
+            )
             actual_token_count = binary_eval_mask.sum().clamp(min=1e-6)
             accuracy = correct.sum().float() / actual_token_count
 

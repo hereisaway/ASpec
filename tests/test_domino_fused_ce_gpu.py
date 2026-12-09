@@ -230,10 +230,22 @@ def _run_dispatch_comparison(model, inputs, monkeypatch):
     # backbone branches actually took the fused path.
     monkeypatch.setattr(domino_module, "use_fused_ce", real_use)
     monkeypatch.setattr(domino_module, "ce_from_logits", counted_ce)
+
+    real_argmax = torch.argmax
+    argmax_calls = []
+
+    def counted_argmax(*args, **kwargs):
+        argmax_calls.append(1)
+        return real_argmax(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "argmax", counted_argmax)
     loss_fused, *_ = model(**inputs)
     loss_fused.backward()
+    monkeypatch.setattr(torch, "argmax", real_argmax)
 
     assert len(calls) == 2
+    assert not argmax_calls
+    assert model._last_corrected_hits is not None
     torch.testing.assert_close(loss_fused, loss_ref, rtol=2e-2, atol=2e-3)
     for name, param in model.named_parameters():
         if param.grad is None:
@@ -258,3 +270,30 @@ def test_domino_bf16_dispatch_matches_reference(monkeypatch, lambda_base):
     inputs = _make_domino_inputs()
     model.train()
     _run_dispatch_comparison(model, inputs, monkeypatch)
+
+
+def test_domino_backbone_metrics_reuse_fused_hits(monkeypatch):
+    model = _make_domino_model().to(device="cuda")
+    model.collect_extra_position_metrics = True
+    inputs = _make_domino_inputs()
+    model.train()
+
+    real_argmax = torch.argmax
+    argmax_calls = []
+
+    def fail_argmax(*args, **kwargs):
+        argmax_calls.append(1)
+        raise AssertionError("fused hits should avoid torch.argmax")
+
+    monkeypatch.setattr(torch, "argmax", fail_argmax)
+    try:
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss, *_ = model(**inputs)
+            loss.backward()
+    finally:
+        monkeypatch.setattr(torch, "argmax", real_argmax)
+
+    assert not argmax_calls
+    assert model._last_corrected_hits is not None
+    assert model._last_backbone_hits is not None
+    assert "backbone_acc_pp" in model._last_extra_position_metrics
