@@ -219,42 +219,45 @@ def test_plan_rejects_invalid_domino_lambda_curriculum(tmp_path, overrides):
         compile_execution_plan(config, config_path=str(_EXAMPLE), cli_args=args)
 
 
-def test_lambda_curriculum_matches_reference_microbatch_counter():
+def test_lambda_curriculum_uses_completed_optimizer_updates():
     trainer = object.__new__(DominoTrainer)
     trainer.lambda_base = 0.3
     trainer.lambda_base_start = 1.0
     trainer.lambda_base_decay_ratio = 1.0
     trainer.lambda_total_steps = 8
-    assert trainer._lambda_base_for_micro_step(1) == pytest.approx(0.875)
-    assert trainer._lambda_base_for_micro_step(2) == pytest.approx(0.75)
-    assert trainer._lambda_base_for_micro_step(4) == pytest.approx(0.5)
-    assert trainer._lambda_base_for_micro_step(8) == pytest.approx(0.0)
-    assert trainer._lambda_base_for_micro_step(99) == pytest.approx(0.0)
+    assert trainer._lambda_base_for_update(0) == pytest.approx(1.0)
+    assert trainer._lambda_base_for_update(1) == pytest.approx(0.875)
+    assert trainer._lambda_base_for_update(4) == pytest.approx(0.5)
+    assert trainer._lambda_base_for_update(8) == pytest.approx(0.0)
+    assert trainer._lambda_base_for_update(99) == pytest.approx(0.0)
 
     trainer.lambda_base_start = None
     trainer.lambda_base_decay_ratio = None
-    assert trainer._lambda_base_for_micro_step(4) == pytest.approx(0.3)
+    assert trainer._lambda_base_for_update(4) == pytest.approx(0.3)
 
 
-def test_training_loop_advances_lambda_per_microbatch(monkeypatch):
+def test_training_loop_keeps_lambda_fixed_during_accumulation(monkeypatch):
     trainer = object.__new__(DominoTrainer)
     trainer.global_step = 0
     trainer.lambda_base = 0.3
     trainer.lambda_base_start = 1.0
     trainer.lambda_base_decay_ratio = 1.0
     trainer.lambda_total_steps = 8
-    trainer.args = SimpleNamespace(draft_accumulation_steps=2)
     captured = []
     trainer.dflash = SimpleNamespace(set_lambda_base=captured.append)
     monkeypatch.setattr(DFlashTrainer, "_train_step", lambda self, **kwargs: {})
 
     trainer._train_step(
-        batch=None, accumulation_steps=2, step=1, batch_idx=0, num_batches=2
+        batch=None, accumulation_steps=128, step=1, batch_idx=0, num_batches=128
     )
     trainer._train_step(
-        batch=None, accumulation_steps=2, step=1, batch_idx=1, num_batches=2
+        batch=None, accumulation_steps=128, step=1, batch_idx=127, num_batches=128
     )
-    assert captured == pytest.approx([0.875, 0.75])
+    trainer.global_step += 1
+    trainer._train_step(
+        batch=None, accumulation_steps=128, step=2, batch_idx=0, num_batches=128
+    )
+    assert captured == pytest.approx([1.0, 1.0, 0.875])
 
 
 def test_backbone_eval_metrics_aggregate_per_position(monkeypatch):
@@ -425,7 +428,7 @@ def test_checkpoint_topology_pins_domino_lambda_curriculum():
     objective = current["training_objective"]
     assert objective["lambda_base_start"] == 1.0
     assert objective["lambda_base_decay_ratio"] == 1.0
-    assert objective["lambda_base_total_steps"] == 8
+    assert objective["lambda_base_total_updates"] == 8
 
     metadata = {"world_size": 2, "training_topology": json.loads(json.dumps(current))}
     _validate_exact_resume_topology(args, metadata)
@@ -437,13 +440,12 @@ def test_checkpoint_topology_pins_domino_lambda_curriculum():
         _validate_exact_resume_topology(args, changed)
 
     args.lr_total_steps = 16
-    with pytest.raises(RuntimeError, match="lambda_base_total_steps"):
+    with pytest.raises(RuntimeError, match="lambda_base_total_updates"):
         _validate_exact_resume_topology(args, metadata)
 
-    missing_horizon = json.loads(json.dumps(metadata))
-    del missing_horizon["training_topology"]["training_objective"][
-        "lambda_base_total_steps"
-    ]
+    old_schedule = json.loads(json.dumps(metadata))
+    old_objective = old_schedule["training_topology"]["training_objective"]
+    old_objective["lambda_base_total_steps"] = old_objective.pop("lambda_base_total_updates")
     args.lr_total_steps = 8
-    with pytest.raises(RuntimeError, match="lambda_base_total_steps"):
-        _validate_exact_resume_topology(args, missing_horizon)
+    with pytest.raises(RuntimeError, match="lambda_base_total_updates"):
+        _validate_exact_resume_topology(args, old_schedule)

@@ -48,17 +48,8 @@ class DominoTrainer(DFlashTrainer):
             value = getattr(self, "lambda_total_steps", 1)
         return max(1, int(value))
 
-    def _accumulation_steps(self) -> int:
-        args = getattr(self, "args", None)
-        value = getattr(args, "draft_accumulation_steps", 1) if args is not None else 1
-        return max(1, int(value))
-
-    def _lambda_base_for_micro_step(self, micro_step: int) -> float:
-        """Linear schedule using SpecForge's 1-based microbatch counter.
-
-        ``total_steps`` is measured in optimizer updates; with accumulation > 1
-        the counter advances per microbatch, matching the reference trainer.
-        """
+    def _lambda_base_for_update(self, completed_updates: int) -> float:
+        """Evaluate the linear curriculum in optimizer-update units."""
         start = getattr(self, "lambda_base_start", None)
         if start is None:
             return float(getattr(self, "lambda_base", 0.3))
@@ -69,7 +60,7 @@ class DominoTrainer(DFlashTrainer):
                 * float(getattr(self, "lambda_base_decay_ratio", 1.0))
             ),
         )
-        progress = min(max(int(micro_step), 1) / decay_steps, 1.0)
+        progress = min(max(completed_updates, 0) / decay_steps, 1.0)
         value = float(start) * (1.0 - progress)
         return max(0.0, min(1.0, value))
 
@@ -97,7 +88,7 @@ class DominoTrainer(DFlashTrainer):
             loss_decay_gamma=self.loss_decay_gamma,
             ce_loss_alpha=self.ce_loss_alpha,
             l1_loss_alpha=self.l1_loss_alpha,
-            lambda_base=self._lambda_base_for_micro_step(1),
+            lambda_base=self._lambda_base_for_update(0),
             deterministic_anchor_sampling=getattr(
                 self.args, "deterministic_anchor_sampling", False
             ),
@@ -120,16 +111,11 @@ class DominoTrainer(DFlashTrainer):
         mixed = metrics.get("train/mixed_ce")
         if mixed is not None:
             metrics["train/avg_loss"] = mixed
-        last_micro = max(1, int(self.global_step) * self._accumulation_steps())
-        metrics["train/lambda_base"] = self._lambda_base_for_micro_step(last_micro)
+        metrics["train/lambda_base"] = self._lambda_base_for_update(self.global_step - 1)
         return metrics
 
     def _train_step(self, batch, accumulation_steps, step, batch_idx, num_batches):
-        # Match SpecForge: advance the schedule counter before every microbatch.
-        micro_step = (
-            int(self.global_step) * int(accumulation_steps) + int(batch_idx) + 1
-        )
-        self.dflash.set_lambda_base(self._lambda_base_for_micro_step(micro_step))
+        self.dflash.set_lambda_base(self._lambda_base_for_update(self.global_step))
         return super()._train_step(
             batch=batch,
             accumulation_steps=accumulation_steps,
@@ -139,9 +125,8 @@ class DominoTrainer(DFlashTrainer):
         )
 
     def eval_from_cache(self):
-        # Evaluate at the value used by the most recently completed microbatch.
-        last_micro = max(1, int(self.global_step) * self._accumulation_steps())
-        self.dflash.set_lambda_base(self._lambda_base_for_micro_step(last_micro))
+        # Match the loss used for the most recently completed optimizer update.
+        self.dflash.set_lambda_base(self._lambda_base_for_update(self.global_step - 1))
         previous = getattr(self.dflash, "collect_extra_position_metrics", False)
         self.dflash.collect_extra_position_metrics = self.eval_backbone
         try:
@@ -154,8 +139,7 @@ class DominoTrainer(DFlashTrainer):
         mixed = metrics.get("eval/mixed_ce")
         if mixed is not None:
             metrics["eval/avg_loss"] = mixed
-        last_micro = max(1, int(self.global_step) * self._accumulation_steps())
-        metrics["eval/lambda_base"] = self._lambda_base_for_micro_step(last_micro)
+        metrics["eval/lambda_base"] = self._lambda_base_for_update(self.global_step - 1)
         if not all_step_metrics or "backbone_loss_pp" not in all_step_metrics[0]:
             return metrics
 

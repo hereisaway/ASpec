@@ -239,13 +239,12 @@ loss = (1 - lambda_base) * CE(corrected logits, labels)
      + lambda_base     * CE(backbone logits, labels)
 ```
 
-With both curriculum fields set, the trainer evaluates the value at the 1-based
-microbatch counter `m`:
-`start * max(0, 1 - m / max(1, int(lr_total_steps * decay_ratio)))`.
-`lr_total_steps` is measured in optimizer updates; because the counter advances per
-microbatch, accumulation greater than one reaches zero before the last update,
-matching the reference SpecForge Domino trainer. Otherwise the value stays at
-`domino_lambda_base`.
+With both curriculum fields set, the trainer uses the number of completed
+optimizer updates `u`:
+`start * max(0, 1 - u / max(1, int(lr_total_steps * decay_ratio)))`.
+Every microbatch of an update uses the same weight. With a decay ratio of 1,
+the weight reaches zero after the full update horizon. Otherwise, when the
+curriculum fields are unset, the weight stays at `domino_lambda_base`.
 `lambda_base=1`
 removes the correction contribution and keeps the selected label layout (the
 correction head receives no useful gradient). It equals the plain DFlash objective

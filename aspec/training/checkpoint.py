@@ -134,7 +134,7 @@ def _logical_training_topology(args: Any, world_size: int) -> dict[str, Any]:
                         "Domino lambda_base curriculum requires an effective "
                         "lr_total_steps or num_train_steps horizon"
                     )
-                topology["training_objective"]["lambda_base_total_steps"] = horizon
+                topology["training_objective"]["lambda_base_total_updates"] = horizon
         if args.draft_algorithm == "jetspec":
             topology["training_objective"]["loss"] = "temperature_scaled_forward_kl"
             topology["training_objective"]["distillation_temperature"] = getattr(
@@ -284,9 +284,9 @@ def _validate_exact_resume_topology(args: Any, metadata: dict[str, Any], *, chec
             if key not in objective
         ]
         if objective.get("lambda_base_start") is not None and (
-            "lambda_base_total_steps" not in objective
+            "lambda_base_total_updates" not in objective
         ):
-            missing.append("lambda_base_total_steps")
+            missing.append("lambda_base_total_updates")
         missing += [
             key for key in ("shift_label", "pure_draft_prefix_len")
             if key not in semantics
