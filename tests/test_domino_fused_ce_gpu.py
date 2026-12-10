@@ -330,9 +330,14 @@ def test_domino_fused_metrics_use_branch_specific_hits(monkeypatch):
     rows = bsz * n_blocks * block_size
     corrected_logits = torch.randn(rows, 8, device="cuda")
     targets = corrected_logits.argmax(-1)
-    base_logits = torch.randn(rows, 8, device="cuda")
-    # Force a nonzero, but not identical, set of backbone hits.
-    base_logits[: rows // 2, targets[: rows // 2]] += 10.0
+    base_logits = torch.zeros(rows, 8, device="cuda")
+    row_ids = torch.arange(rows, device="cuda")
+    first = rows // 2
+    # Deterministic: first half matches the target, second half is wrong.
+    base_logits[row_ids[:first], targets[:first]] = 10.0
+    base_logits[row_ids[first:], targets[first:]] = -10.0
+    wrong = (targets[first:] + 1) % base_logits.shape[1]
+    base_logits[row_ids[first:], wrong] = 10.0
     corrected_hits = (corrected_logits.argmax(-1) == targets).float()
     base_hits = (base_logits.argmax(-1) == targets).float()
     assert corrected_hits.all() and base_hits.any() and not base_hits.all()
