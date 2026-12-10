@@ -26,6 +26,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from tools.validation.dspark_checkpoint_comparison import read_group
+from tools.validation.dspark_cp1_probe import dspark_probe_trainer
 from tools.validation.dspark_nonpacking_alignment import (
     additive_terms,
     tensor_sha,
@@ -127,9 +128,13 @@ def prepare_rows(cache, count, head):
 def run_case(model, namespace, rows, head):
     import torch
 
-    trainer_api = importlib.import_module(namespace + ".training.dflash_trainer").DFlashTrainer
     parameters = [(key, p) for key, p in model.named_parameters() if p.requires_grad]
-    proxy = SimpleNamespace(optimizer=SimpleNamespace(model_params=[p for _, p in parameters]))
+    if namespace == "aspec":
+        trainer = dspark_probe_trainer()
+    else:
+        from torchspec.training.dflash_trainer import DFlashTrainer
+
+        trainer = SimpleNamespace(optimizer=SimpleNamespace(model_params=[p for _, p in parameters]))
     totals, observations = [], []
     hooks = []
     current = {}
@@ -145,19 +150,23 @@ def run_case(model, namespace, rows, head):
         hooks.append(getattr(model.draft_model, name).register_forward_hook(observe(name)))
     model.zero_grad(set_to_none=True)
     try:
-        for row in rows:
+        for index, row in enumerate(rows):
             values = dict(row)
             if namespace == "torchspec":
                 anchors, keep = values.pop("injected_anchors"), values.pop("injected_keep_mask")
                 model._sample_anchor_positions = lambda seq, mask, dev: (anchors, keep)
             output = model(**values, lm_head_weight=head.lm_head.weight)
-            trainer_api._backward(proxy, output[6][0], len(rows))
+            if namespace == "aspec":
+                trainer._backward_loss_terms(*output[6], len(rows), index, len(rows))
+            else:
+                DFlashTrainer._backward(trainer, output[6][0], len(rows))
             totals.append(additive_terms(output).cpu())
             observations.append(dict(current))
             current.clear()
-        trainer_api._normalize_accumulated_gradients(
-            proxy, torch.stack(totals).sum(dim=0)[1].cuda(), len(rows)
-        )
+        if namespace == "torchspec":
+            DFlashTrainer._normalize_accumulated_gradients(
+                trainer, torch.stack(totals).sum(dim=0)[1].cuda(), len(rows)
+            )
         gradients = {
             name: p.grad.detach().cpu().clone() if p.grad is not None else None
             for name, p in parameters

@@ -13,11 +13,18 @@
 # limitations under the License.
 
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
 
-from tools.validation.dspark_cp1_probe import gradient_difference, rows_for_mode, to_device
+from tools.validation.dspark_cp1_probe import (
+    gradient_difference,
+    native_window,
+    rows_for_mode,
+    to_device,
+)
+from tools.validation.dspark_trajectory_probe import run_case
 
 
 def test_probe_compares_all_coordinates_not_only_gradient_norm():
@@ -49,13 +56,52 @@ def test_probe_preserves_packed_input_structure_and_precision():
     assert result["anchor_seed"] is None
 
 
+@pytest.mark.parametrize("probe", [native_window, run_case])
+def test_aspec_probe_averages_microbatch_gradients(probe):
+    class ProbeModel(torch.nn.Module):
+        ce_loss_alpha, l1_loss_alpha, confidence_head_alpha = 1.0, 0.0, 0.0
+
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(1.0))
+            self.draft_model = torch.nn.Module()
+            self.draft_model.final_norm = torch.nn.Identity()
+            self.draft_model.confidence_head = torch.nn.Identity()
+            self.sync = []
+
+        def set_requires_gradient_sync(self, enabled):
+            self.sync.append(enabled)
+
+        def forward(self, weight, slope, lm_head_weight):
+            numerator = self.weight * weight * slope
+            zero = numerator.detach().new_zeros(())
+            terms = {"ce_loss": (numerator,), "l1_loss": (zero,), "confidence_loss": (zero,)}
+            return (None,) * 5 + (terms, (numerator, weight))
+
+    model = ProbeModel()
+    rows = [
+        {"weight": torch.tensor(1.0), "slope": 1.0},
+        {"weight": torch.tensor(9.0), "slope": 3.0},
+    ]
+    head = torch.tensor(0.0)
+    if probe is native_window:
+        optimizer = SimpleNamespace(model_params=[model.weight])
+        report = native_window(model, rows, head, "aspec", False, optimizer)
+        gradient = model.weight.grad
+        assert model.sync == [False, True]
+    else:
+        target = SimpleNamespace(lm_head=SimpleNamespace(weight=head))
+        report, gradients, _ = run_case(model, "aspec", rows, target)
+        gradient = gradients["weight"]
+    torch.testing.assert_close(gradient, torch.tensor(2.0))
+    assert report["loss"] == pytest.approx(2.8)
+
+
 @pytest.mark.skipif(
     os.environ.get("ASPEC_RUN_GPU_INTEGRATION") != "1",
     reason="opt-in CUDA scalar coefficient regression",
 )
 def test_native_normalization_keeps_fp32_tensor_coefficient():
-    from types import SimpleNamespace
-
     from aspec.training.dflash_trainer import DFlashTrainer
 
     values = (torch.arange(-4000, 4000, device="cuda").float() / 100).bfloat16()

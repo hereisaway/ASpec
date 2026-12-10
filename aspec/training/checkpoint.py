@@ -99,6 +99,7 @@ def _logical_training_topology(args: Any, world_size: int) -> dict[str, Any]:
         fields = ("num_anchors", "num_target_layers", "loss_decay_gamma",
                   "ce_loss_alpha", "l1_loss_alpha")
         if prefix == "dspark":
+            topology["training_objective"]["loss_normalization"] = "global_microbatch_mean_v1"
             topology["training_objective"]["lm_head_precision"] = getattr(args, "dspark_lm_head_precision", "bf16")
             fields += ("confidence_head_alpha",)
             for side in ("target", "draft"):
@@ -221,6 +222,11 @@ def _validate_exact_resume_topology(args: Any, metadata: dict[str, Any], *, chec
         raise RuntimeError("Exact resume cannot change Megatron gradient precision; use weights-only initialization")
     if getattr(args, "draft_algorithm", None) == "dspark":
         saved_objective = (saved_topology or {}).get("training_objective") or {}
+        if saved_objective.get("loss_normalization") != current_topology["training_objective"]["loss_normalization"]:
+            raise RuntimeError(
+                "Exact resume requires matching DSpark loss_normalization; "
+                "use continual_training=true for a weights-only new stage."
+            )
         if saved_objective.get("lm_head_precision", "bf16") != getattr(args, "dspark_lm_head_precision", "bf16"):
             raise RuntimeError("Exact resume cannot change dspark_lm_head_precision; use weights-only initialization")
         for side in ("target", "draft"):

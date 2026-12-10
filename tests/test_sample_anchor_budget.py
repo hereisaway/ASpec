@@ -149,11 +149,13 @@ def test_sample_policy_is_in_plan_and_resume_identity():
     assert plan["workload"]["objective"]["anchor_sampling_scope"] == "sample"
     args = SimpleNamespace(draft_algorithm="dspark", dflash_block_size=7,
                            anchor_sampling_scope="sample", world_size=1)
-    assert _logical_training_topology(args, 1)["training_objective"]["anchor_sampling_scope"] == "sample"
+    topology = _logical_training_topology(args, 1)
+    assert topology["training_objective"].pop("anchor_sampling_scope") == "sample"
+    metadata = {"world_size": 1, "training_topology": topology}
     with pytest.raises(RuntimeError, match="anchor_sampling_scope"):
-        _validate_exact_resume_topology(args, {"world_size": 1})
+        _validate_exact_resume_topology(args, metadata)
     args.anchor_sampling_scope = "row"
-    _validate_exact_resume_topology(args, {"world_size": 1})
+    _validate_exact_resume_topology(args, metadata)
 
 
 def test_packed_dspark_loss_and_gradient_equal_independent_document_terms():

@@ -513,6 +513,21 @@ class DFlashTrainer(Trainer):
         scaled_loss.backward()
         return loss
 
+    def _backward_loss_terms(
+        self, loss_numerator, loss_denominator, accumulation_steps, batch_idx, num_batches,
+    ):
+        if batch_idx == 0:
+            self._accumulated_loss_denominator = loss_denominator.detach().clone()
+        else:
+            self._accumulated_loss_denominator.add_(loss_denominator.detach())
+
+        self._backward(loss_numerator, accumulation_steps=accumulation_steps)
+        if batch_idx == num_batches - 1:
+            self._normalize_accumulated_gradients(
+                self._accumulated_loss_denominator,
+                accumulation_steps,
+            )
+
     def _normalize_accumulated_gradients(
         self,
         local_denominator: torch.Tensor,
@@ -628,12 +643,8 @@ class DFlashTrainer(Trainer):
     def _reduce_loss_components(self, all_step_metrics: list[dict], prefix: str) -> dict:
         """Reduce extra loss components into ``{prefix}{key}`` token-pooled means.
 
-        Components arrive as ``(numerator, denominator)`` pairs and are pooled the
-        same way the optimized objective is: sum both sides over the accumulation
-        window and the data-parallel group, then divide once. Averaging pre-divided
-        per-micro-batch means instead would weight a sparsely supervised
-        micro-batch the same as a dense one, so the component curves could diverge
-        from the loss actually being optimized.
+        Reporting pools each numerator and denominator over the accumulation
+        window and data-parallel group, independently of backward normalization.
 
         All keys share one all-reduce and one host sync.
         """
@@ -810,19 +821,8 @@ class DFlashTrainer(Trainer):
         )
         evt_fwd_e.record()
 
-        loss_numerator, loss_denominator = loss_terms
-        if batch_idx == 0:
-            self._accumulated_loss_denominator = loss_denominator.detach().clone()
-        else:
-            self._accumulated_loss_denominator.add_(loss_denominator.detach())
-
         evt_bwd_s.record()
-        self._backward(loss_numerator, accumulation_steps=accumulation_steps)
-        if batch_idx == num_batches - 1:
-            self._normalize_accumulated_gradients(
-                self._accumulated_loss_denominator,
-                accumulation_steps,
-            )
+        self._backward_loss_terms(*loss_terms, accumulation_steps, batch_idx, num_batches)
         evt_bwd_e.record()
 
         return {

@@ -250,7 +250,7 @@ def source_identity(trainer, expected):
         raise RuntimeError(f"Wrong ASpec checkout: {root}, expected {expected}")
     files = {}
     for method in (type(trainer), trainer._train_core_from_queue, trainer._train_step,
-                   trainer._normalize_accumulated_gradients, type(trainer.optimizer),
+                   trainer._backward_loss_terms, trainer._finish_gradient_sync, type(trainer.optimizer),
                    type(trainer.optimizer).step, checkpoint.save, checkpoint.load):
         path = Path(inspect.getfile(method)).resolve()
         if path == Path(__file__).with_name("torch_tp_dspark.py").resolve():

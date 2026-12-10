@@ -27,6 +27,9 @@ forward, train step, and metric aggregation) via subclass hooks.
 
 from argparse import Namespace
 
+import torch
+import torch.distributed as dist
+
 from aspec.models.draft.dspark import (
     DSparkConfig,
     DSparkDraftModel,
@@ -66,6 +69,24 @@ class DSparkTrainer(DFlashTrainer):
     # ------------------------------------------------------------------
     # Build hooks (override DFlashTrainer's defaults)
     # ------------------------------------------------------------------
+
+    def _backward_loss_terms(
+        self, loss_numerator, loss_denominator, accumulation_steps, batch_idx, num_batches,
+    ):
+        denominator = loss_denominator.detach().float().clone()
+        world_size = 1
+        if dist.is_initialized():
+            world_size = dist.get_world_size(self.dp_group)
+            if world_size > 1:
+                dist.all_reduce(denominator, group=self.dp_group)
+        # Replica gradients are averaged, and _backward divides by the window length.
+        scale = torch.where(denominator > 0, world_size / (denominator + 1e-6), 0.0)
+        self._backward(loss_numerator * scale, accumulation_steps=accumulation_steps)
+        if batch_idx == num_batches - 1:
+            self._finish_gradient_sync()
+
+    def _finish_gradient_sync(self):
+        """FSDP finishes reductions in backward. Megatron finishes them explicitly."""
 
     def _init_target_lm_head(self, target_model_path):
         super()._init_target_lm_head(target_model_path)

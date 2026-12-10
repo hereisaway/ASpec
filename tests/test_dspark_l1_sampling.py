@@ -223,14 +223,17 @@ def test_sampling_requires_an_active_l1_objective():
         compile_execution_plan(config, config_path=str(CONFIG))
 
 
-def test_legacy_checkpoint_means_default_sampling():
+def test_missing_sampling_fields_mean_default_sampling():
     args = Namespace(world_size=1, draft_algorithm="dspark", dflash_block_size=7)
-    legacy = {"world_size": 1, "training_topology": {"world_size": 1, "draft_algorithm": "dspark",
-                                                     "training_objective": {"block_size": 7}}}
-    _validate_exact_resume_topology(args, legacy)
+    topology = _logical_training_topology(args, 1)
+    for side in ("target", "draft"):
+        for name in ("temperature", "top_p", "top_k"):
+            del topology["training_objective"][f"l1_{side}_{name}"]
+    metadata = {"world_size": 1, "training_topology": topology}
+    _validate_exact_resume_topology(args, metadata)
     args.dspark_l1_draft_top_k = 2
     with pytest.raises(RuntimeError, match="dspark_l1_draft_top_k"):
-        _validate_exact_resume_topology(args, legacy)
+        _validate_exact_resume_topology(args, metadata)
 
 
 @GPU

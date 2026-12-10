@@ -16,7 +16,7 @@
 
 All modes use identical initial weights, teacher tensors and active anchors.
 Per-document Flex is a diagnostic control, not a new production training mode.
-Native packed modes preserve the trainer's numerator/2 then 2/denominator rule.
+Native FSDP modes use each framework's training objective.
 """
 
 import argparse
@@ -105,12 +105,27 @@ def wrap_native_fsdp(model, fixture, namespace):
     )
 
 
+def dspark_probe_trainer():
+    import torch.distributed as dist
+
+    from aspec.training.dspark_trainer import DSparkTrainer
+
+    # The probes run the model forward themselves and only need the backward hook.
+    trainer = DSparkTrainer.__new__(DSparkTrainer)
+    trainer.dp_group = dist.group.WORLD
+    return trainer
+
+
 def native_window(model, packed, head, namespace, per_document, optimizer):
     """Call native backward/normalization, including FP32 tensor coefficients."""
     import torch.distributed as dist
 
-    trainer_class = importlib.import_module(namespace + ".training.dflash_trainer").DFlashTrainer
-    trainer = SimpleNamespace(optimizer=optimizer, dp_group=dist.group.WORLD)
+    if namespace == "aspec":
+        trainer = dspark_probe_trainer()
+    else:
+        from torchspec.training.dflash_trainer import DFlashTrainer
+
+        trainer = SimpleNamespace(optimizer=optimizer, dp_group=dist.group.WORLD)
     device = next(model.parameters()).device
     rows = rows_for_mode(packed, per_document)
     totals, denominator_sum = [], None
@@ -125,11 +140,14 @@ def native_window(model, packed, head, namespace, per_document, optimizer):
                 values.update(injected_anchors=anchors, injected_keep_mask=keep)
         out = model(**values, lm_head_weight=head)
         numerator, denominator = out[6]
-        if denominator_sum is None:
-            denominator_sum = denominator.detach().clone()
+        if namespace == "aspec":
+            trainer._backward_loss_terms(numerator, denominator, len(rows), index, len(rows))
         else:
-            denominator_sum.add_(denominator.detach())
-        trainer_class._backward(trainer, numerator, len(rows))
+            if denominator_sum is None:
+                denominator_sum = denominator.detach().clone()
+            else:
+                denominator_sum.add_(denominator.detach())
+            DFlashTrainer._backward(trainer, numerator, len(rows))
         totals.append(
             [
                 float(numerator.detach()),
@@ -138,7 +156,8 @@ def native_window(model, packed, head, namespace, per_document, optimizer):
             ]
         )
         del out, values
-    trainer_class._normalize_accumulated_gradients(trainer, denominator_sum, len(rows))
+    if namespace == "torchspec":
+        DFlashTrainer._normalize_accumulated_gradients(trainer, denominator_sum, len(rows))
     return loss_record(totals)
 
 
@@ -215,7 +234,7 @@ def probe_mode(fixture, captured, output, mode, step):
         production_semantics_changed=False,
         diagnostic_execution="Native FSDP2/trainer normalization; no target regeneration or optimizer update"
         if native_fsdp
-        else "Legacy plain BF16 control; Python scalar normalization differs from native trainer",
+        else "Legacy plain BF16 control with window-pooled Python scalar normalization",
         harness_sha256=pipeline.file_sha(__file__),
     )
     save_new(gradients, Path(output) / f"{mode}-gradients.pt")

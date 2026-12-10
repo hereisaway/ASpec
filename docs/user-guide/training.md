@@ -30,6 +30,11 @@ load. Missing/incompatible required state fails rather than quietly becoming wei
 CPU RNG state must be a valid saved byte tensor; a CUDA resume also requires saved CUDA RNG
 state. An incomplete legacy checkpoint cannot be used for exact resume.
 
+DSpark exact resume requires the checkpoint to record the same loss normalization. DSpark now
+normalizes each microbatch by its supervision weight across Draft ranks, then averages the
+microbatch gradients over the optimizer step. To reuse weights from a checkpoint that predates
+this rule, set `training.continual_training=true` with `training.load_path` to start a new phase.
+
 For a preplanned split, keep `training.lr_total_steps` equal to the **full** horizon in both segments,
 even when the first `num_train_steps` is smaller. Do not silently change data/objective/topology/model
 semantics across exact resume. Iteration names are one ahead of completed steps. Hidden `.incomplete`

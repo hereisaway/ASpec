@@ -439,6 +439,34 @@ def test_exact_resume_rejects_world_size_change_before_loading_shards(
     load_mock.assert_not_called()
 
 
+@pytest.mark.parametrize("saved_rule", [None, "window_pooled_mean"])
+def test_dspark_old_objective_requires_weights_only(tmp_path, monkeypatch, saved_rule):
+    base, artifact = _checkpoint(tmp_path, staged=False)
+    actor = _load_actor(base)
+    actor.args.draft_algorithm = "dspark"
+    actor.args.dflash_block_size = 7
+    metadata_path = artifact / "meta.json"
+    metadata = json.loads(metadata_path.read_text())
+    topology = checkpoint._logical_training_topology(actor.args, 1)
+    objective = topology["training_objective"]
+    assert objective.pop("loss_normalization") == "global_microbatch_mean_v1"
+    if saved_rule is not None:
+        objective["loss_normalization"] = saved_rule
+    metadata["training_topology"] = topology
+    metadata_path.write_text(json.dumps(metadata))
+
+    load_shard = mock.Mock()
+    monkeypatch.setattr(checkpoint.dcp, "load", load_shard)
+    with pytest.raises(RuntimeError, match="loss_normalization.*weights-only"):
+        checkpoint.load(actor)
+    load_shard.assert_not_called()
+
+    actor.args.continual_training = True
+    assert checkpoint.load(actor)["rng"] is None
+    load_shard.assert_called_once()
+    assert load_shard.call_args.kwargs["checkpoint_id"] == str(artifact / "model")
+
+
 def test_exact_resume_rejects_logical_parallelism_change(tmp_path, monkeypatch):
     base, artifact = _checkpoint(tmp_path, staged=False)
     metadata_path = artifact / "meta.json"

@@ -240,3 +240,48 @@ def test_training_step_passes_logical_seed_without_cuda_or_new_rng_state(monkeyp
     trainer._train_step({}, 1, 999, 0, 1)
     trainer._train_step({}, 1, 999, 0, 1)  # exact resume's same saved optimizer step
     assert observed == [anchor_sampling_seed(19, 7, 0, 2)] * 2
+
+
+def _run_dspark_accumulation(rank, rendezvous):
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        # One empty rank, unequal global weights (2 and 10), then an empty microbatch.
+        weights = ((2, 1, 0), (0, 9, 0))[rank]
+        slopes = ((3, 4, 0), (0, 2, 0))[rank]
+        parameter = torch.nn.Parameter(torch.tensor(1.0))
+        trainer = DSparkTrainer.__new__(DSparkTrainer)
+        trainer.dp_group = dist.group.WORLD
+        for i, (weight, slope) in enumerate(zip(weights, slopes)):
+            trainer._backward_loss_terms(
+                parameter * slope * weight, torch.tensor(float(weight)), 3, i, 3,
+            )
+        dist.all_reduce(parameter.grad)
+        parameter.grad.div_(2)  # FSDP/DDP averages replica gradients.
+        expected = (6 / (2 + 1e-6) + 22 / (10 + 1e-6)) / 3
+        torch.testing.assert_close(parameter.grad, torch.tensor(expected))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dspark_global_microbatch_gradient(tmp_path):
+    torch.multiprocessing.spawn(
+        _run_dspark_accumulation, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2,
+    )
+
+
+def test_megatron_microbatch_finishes_gradient_sync_once():
+    from unittest.mock import Mock
+
+    from aspec.training.megatron_trainer import MegatronDSparkTrainer
+
+    trainer = MegatronDSparkTrainer.__new__(MegatronDSparkTrainer)
+    trainer.model = Mock()
+    trainer.tp_size = 1
+    parameter = torch.nn.Parameter(torch.tensor(3.0))
+    trainer._backward_loss_terms(parameter * 2, torch.tensor(2.0), 2, 0, 2)
+    trainer.model.finish_grad_sync.assert_not_called()
+    trainer._backward_loss_terms(parameter * 8, torch.tensor(4.0), 2, 1, 2)
+    trainer.model.finish_grad_sync.assert_called_once_with()
+    torch.testing.assert_close(parameter.grad, torch.tensor(1.5))

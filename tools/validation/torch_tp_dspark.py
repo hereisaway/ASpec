@@ -166,12 +166,11 @@ class TorchTPDSparkTrainer(DSparkTrainer):
         model._aspec_checkpoint_state, model._aspec_load_checkpoint_state = state, load
         return model
 
-    def _normalize_accumulated_gradients(self, local_denominator, accumulation_steps):
+    def _finish_gradient_sync(self):
         flat = [p.grad.view(-1) for p in self._partial_norm_parameters]
         torch._foreach_copy_(self._partial_views, flat)
         dist.all_reduce(self._partial_buffer, group=self.tp_group)
         torch._foreach_copy_(flat, self._partial_views)
-        return super()._normalize_accumulated_gradients(local_denominator, accumulation_steps)
 
     def pop_committed_work(self, optimizer_step):
         local = super().pop_committed_work(optimizer_step)
