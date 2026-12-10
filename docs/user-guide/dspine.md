@@ -46,6 +46,50 @@ SDPA/FA4/cuDNN training and whole-model compile fail closed at Plan time.
 - `DSpineTrainer` reuses the DFlash optimizer/checkpoint path and adds the
   accumulation-window replay described below.
 
+### Loss epilogue
+
+On SM90 CUDA BF16 logits, the full-vocabulary L1 term uses
+`aspec.models.ops.tiled_l1.tiled_l1_from_logits`, the same tiled FP32 epilogue
+used by DSpark. It stores normalization statistics and BF16 logits instead of
+materializing FP32 draft/teacher probability tensors, and reconstructs the
+backward probabilities from those statistics. CPU, non-BF16, non-SM90,
+non-contiguous and whole-model compile inputs keep the PyTorch softmax L1
+reference. `DSpineModel.l1_loss_backend` reports `tiled_fp32` or `torch`.
+`teacher_probs` is still materialized for the refinement candidate mass; a
+later increment can remove it.
+
+Loss-only benchmark on one H100 PCIe (128 blocks x 15 positions = 1920 rows,
+vocab 151936, five warmup and twenty measured iterations) via
+`python tools/performance/bench_dspine_l1.py --out dspine_l1_bench.json`.
+The reported run used Python 3.11.18, CUDA 13.0, torch 2.13.0+cu130 and
+Triton 3.7.1 at source revision `5516fcb`:
+
+| Cell | Median | Peak extra |
+| --- | ---: | ---: |
+| PyTorch FP32 softmax L1 | 19.01 ms | 4.67 GB |
+| Tiled `tiled_l1_from_logits` | 2.42 ms | 0.58 GB |
+
+The fused loss and gradient norm matched the reference within `6.1e-8` and
+`6.3e-8` relative in that run. This isolates the L1 epilogue; it excludes the
+Draft backbone, Target inference, transport, optimizer, convergence, acceptance
+and serving throughput.
+
+A fixed-anchor A/B through the real DSpine loss path (FlexAttention, refinement
+enabled, 128 anchors x 15 positions, vocab 151936, reduced hidden width 64 and
+two layers for a fast loss-path comparison) via
+`python tools/performance/bench_dspine_loss.py --out dspine_loss_bench.json`
+on the same H100 PCIe and software versions as above measured:
+
+| Cell | Median | Peak extra |
+| --- | ---: | ---: |
+| PyTorch L1 path | 60.92 ms | 6.44 GB |
+| Tiled L1 path | 54.47 ms | 4.10 GB |
+
+The real path is about 1.12x faster and uses about 2.33 GB less peak extra;
+loss matched exactly and the full parameter-gradient relative L2 delta was
+`1.3e-4`. `teacher_probs` is still materialized for the refinement candidate
+mass in both cells, so this gain is smaller than the isolated L1-cell table.
+
 ## Recipe and held-out observations
 
 The catalog recipe is `configs/recipes/dspine_qwen3_8b.yaml` (Qwen3-8B Target,

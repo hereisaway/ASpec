@@ -19,6 +19,7 @@ from aspec.models.dflash import (
     _create_dflash_mask_mod,
 )
 from aspec.models.ops.flex_attention import compile_friendly_create_block_mask
+from aspec.models.ops.loss import use_sm90_tiled_l1
 
 
 def refinement_loss(
@@ -97,6 +98,7 @@ class DSpineModel(DFlashModel):
                 "DSpine replaces the CE/L1 mix with its own objective; set "
                 "ce_loss_alpha=1 and l1_loss_alpha=0"
             )
+        self.l1_loss_backend = "torch"
 
     def _prepare_draft_prefix(
         self, input_ids, last_hidden_states, attention_mask, draft_prefix,
@@ -267,9 +269,21 @@ class DSpineModel(DFlashModel):
             ),
         ).reshape(-1, self.block_size - 1, last_hidden_states.shape[-1])
         teacher_logits = F.linear(teacher_hidden, lm_head_weight)
+        # teacher_probs is still needed for the refinement candidate mass; the
+        # tiled L1 path avoids materializing draft_probs and its backward.
         teacher_probs = torch.softmax(teacher_logits.float(), dim=-1)
-        draft_probs = torch.softmax(draft_logits.float(), dim=-1)
-        l1 = ((draft_probs - teacher_probs).abs().sum(-1) * proposal_weights).sum()
+        if use_sm90_tiled_l1(draft_logits, teacher_logits):
+            # Keep the Triton-dependent import out of CPU-only installs, as
+            # DSpark does; the fallback must import and run without Triton.
+            from aspec.models.ops.tiled_l1 import tiled_l1_from_logits
+
+            l1_per_token = tiled_l1_from_logits(draft_logits, teacher_logits)
+            self.l1_loss_backend = "tiled_fp32"
+        else:
+            draft_probs = torch.softmax(draft_logits.float(), dim=-1)
+            l1_per_token = (draft_probs - teacher_probs).abs().sum(-1)
+            self.l1_loss_backend = "torch"
+        l1 = (l1_per_token * proposal_weights).sum()
 
         config = self.draft_model.dspine_config
         # Inference refines the draft's own shortlist; the teacher only supplies

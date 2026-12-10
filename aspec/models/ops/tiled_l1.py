@@ -144,14 +144,17 @@ class _TiledL1(torch.autograd.Function):
             parts = torch.empty((rows, tiles, 4), device=logits.device, dtype=torch.float32)
             loss = torch.empty(logits.shape[:-1], device=logits.device, dtype=torch.float32)
             mean = torch.empty((rows, 3), device=logits.device, dtype=torch.float32)
-            _stats[(rows, tiles)](logits, target, stats, vocab, tiles, _BLOCK, indices,
-                                  target.shape[0] if indices is not None else 0,
-                                  debug=indices is not None, enable_fp_fusion=False)
-            _merge_stats[(rows,)](stats, norms, tiles, triton.next_power_of_2(tiles), enable_fp_fusion=False)
-            # Do not fuse p-q asymmetrically: identical distributions must have
-            # exactly zero L1 and zero subgradient.
-            _partials[(rows, tiles)](logits, target, norms, parts, vocab, tiles, _BLOCK, indices, enable_fp_fusion=False)
-            _merge_partials[(rows,)](parts, loss, mean, tiles, triton.next_power_of_2(tiles), enable_fp_fusion=False)
+            # Triton takes its launch device and stream from the current CUDA
+            # device; bind it to the logits' device on multi-GPU hosts.
+            with torch.cuda.device(logits.device):
+                _stats[(rows, tiles)](logits, target, stats, vocab, tiles, _BLOCK, indices,
+                                      target.shape[0] if indices is not None else 0,
+                                      debug=indices is not None, enable_fp_fusion=False)
+                _merge_stats[(rows,)](stats, norms, tiles, triton.next_power_of_2(tiles), enable_fp_fusion=False)
+                # Do not fuse p-q asymmetrically: identical distributions must have
+                # exactly zero L1 and zero subgradient.
+                _partials[(rows, tiles)](logits, target, norms, parts, vocab, tiles, _BLOCK, indices, enable_fp_fusion=False)
+                _merge_partials[(rows,)](parts, loss, mean, tiles, triton.next_power_of_2(tiles), enable_fp_fusion=False)
             if replay_cache is not None:
                 replay_cache["statistics"] = norms, mean, loss.detach()
                 replay_cache["vocab"] = vocab
@@ -166,10 +169,11 @@ class _TiledL1(torch.autograd.Function):
         vocab = logits.shape[-1]
         rows = logits.numel() // vocab
         grad_logits = torch.empty_like(logits)
-        _backward[(rows, triton.cdiv(vocab, _BLOCK))](
-            logits, target, norms, mean, gradient.contiguous(), grad_logits, vocab, _BLOCK, indices,
-            enable_fp_fusion=False,
-        )
+        with torch.cuda.device(logits.device):
+            _backward[(rows, triton.cdiv(vocab, _BLOCK))](
+                logits, target, norms, mean, gradient.contiguous(), grad_logits, vocab, _BLOCK, indices,
+                enable_fp_fusion=False,
+            )
         return grad_logits, None, None, None
 
 
