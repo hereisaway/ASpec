@@ -273,6 +273,11 @@ backward. CPU, non-BF16, non-contiguous, unavailable Triton, whole-model compile
 and oversized backward buffers keep the PyTorch `F.cross_entropy` reference. The
 objective, checkpoint topology and exact-recovery state are unchanged.
 
+The same fused call also returns per-token argmax hits. Domino reuses them for
+accuracy and, when enabled, the backbone per-position accuracy metrics instead
+of running another full-vocabulary `argmax`; the PyTorch fallback keeps the
+original `argmax` path.
+
 Loss-only benchmark on one H100 PCIe (rows 2048, vocab 151936, `lambda_base=0.3`,
 five warmup and twenty measured iterations) via
 `python tools/performance/bench_domino_loss.py --out domino_loss_bench.json`.

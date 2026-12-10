@@ -230,10 +230,22 @@ def _run_dispatch_comparison(model, inputs, monkeypatch):
     # backbone branches actually took the fused path.
     monkeypatch.setattr(domino_module, "use_fused_ce", real_use)
     monkeypatch.setattr(domino_module, "ce_from_logits", counted_ce)
+
+    real_argmax = torch.argmax
+    argmax_calls = []
+
+    def counted_argmax(*args, **kwargs):
+        argmax_calls.append(1)
+        return real_argmax(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "argmax", counted_argmax)
     loss_fused, *_ = model(**inputs)
     loss_fused.backward()
+    monkeypatch.setattr(torch, "argmax", real_argmax)
 
     assert len(calls) == 2
+    assert not argmax_calls
+    assert model._last_corrected_hits is not None
     torch.testing.assert_close(loss_fused, loss_ref, rtol=2e-2, atol=2e-3)
     for name, param in model.named_parameters():
         if param.grad is None:
@@ -258,3 +270,116 @@ def test_domino_bf16_dispatch_matches_reference(monkeypatch, lambda_base):
     inputs = _make_domino_inputs()
     model.train()
     _run_dispatch_comparison(model, inputs, monkeypatch)
+
+
+def _fail_both_argmax(monkeypatch, calls):
+    def fail_argmax(*args, **kwargs):
+        calls.append(1)
+        raise AssertionError("fused hits should avoid both argmax entry points")
+
+    monkeypatch.setattr(torch, "argmax", fail_argmax)
+    monkeypatch.setattr(torch.Tensor, "argmax", fail_argmax)
+
+
+def test_domino_backbone_metrics_reuse_fused_hits(monkeypatch):
+    model = _make_domino_model().to(device="cuda")
+    model.collect_extra_position_metrics = True
+    inputs = _make_domino_inputs()
+    model.train()
+
+    argmax_calls = []
+    _fail_both_argmax(monkeypatch, argmax_calls)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        loss, *_ = model(**inputs)
+        loss.backward()
+
+    assert not argmax_calls
+    assert model._last_corrected_hits is not None
+    assert model._last_backbone_hits is not None
+    assert "backbone_acc_pp" in model._last_extra_position_metrics
+
+
+def test_domino_eval_metrics_match_reference_path(monkeypatch):
+    model = _make_domino_model().to(device="cuda")
+    model.collect_extra_position_metrics = True
+    inputs = _make_domino_inputs()
+    model.train()
+    real_use = domino_module.use_fused_ce
+
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        monkeypatch.setattr(domino_module, "use_fused_ce", lambda *_: False)
+        _, acc_ref, _, acc_pp_ref, _, _, _ = model(**inputs)
+        backbone_ref = model._last_extra_position_metrics["backbone_acc_pp"]
+
+        monkeypatch.setattr(domino_module, "use_fused_ce", real_use)
+        argmax_calls = []
+        _fail_both_argmax(monkeypatch, argmax_calls)
+        _, acc_fused, _, acc_pp_fused, _, _, _ = model(**inputs)
+        backbone_fused = model._last_extra_position_metrics["backbone_acc_pp"]
+
+    assert not argmax_calls
+    torch.testing.assert_close(acc_fused, acc_ref)
+    torch.testing.assert_close(acc_pp_fused, acc_pp_ref)
+    torch.testing.assert_close(backbone_fused, backbone_ref)
+
+
+def test_domino_fused_metrics_use_branch_specific_hits(monkeypatch):
+    model = _make_domino_model().to(device="cuda")
+    model.collect_extra_position_metrics = True
+    bsz, n_blocks, block_size = 1, 2, model.block_size
+    rows = bsz * n_blocks * block_size
+    corrected_logits = torch.randn(rows, 8, device="cuda")
+    targets = corrected_logits.argmax(-1)
+    base_logits = torch.zeros(rows, 8, device="cuda")
+    row_ids = torch.arange(rows, device="cuda")
+    first = rows // 2
+    # Deterministic: first half matches the target, second half is wrong.
+    base_logits[row_ids[:first], targets[:first]] = 10.0
+    base_logits[row_ids[first:], targets[first:]] = -10.0
+    wrong = (targets[first:] + 1) % base_logits.shape[1]
+    base_logits[row_ids[first:], wrong] = 10.0
+    corrected_hits = (corrected_logits.argmax(-1) == targets).float()
+    base_hits = (base_logits.argmax(-1) == targets).float()
+    assert corrected_hits.all() and base_hits.any() and not base_hits.all()
+    assert not torch.equal(corrected_hits, base_hits)
+
+    model._last_corrected_hits = corrected_hits
+    binary_weights = torch.ones(
+        bsz, n_blocks, block_size, device="cuda", dtype=torch.float32)
+    binary_weights[0, 0, 0] = 0.0
+    binary_weights[0, 1, 3] = 0.0
+    count_per_position = binary_weights.sum(dim=(0, 1))
+    target_ids = targets.view(bsz, n_blocks, block_size)
+
+    argmax_calls = []
+    _fail_both_argmax(monkeypatch, argmax_calls)
+
+    correct = model._accuracy_correct(corrected_logits, targets)
+    expected_correct = corrected_hits.bool()
+    assert torch.equal(correct, expected_correct)
+    masked_correct = expected_correct.view(bsz, n_blocks, block_size) & (
+        binary_weights > 0.5)
+
+    model._last_backbone_report = (
+        torch.zeros(bsz, n_blocks, block_size, device="cuda"),
+        base_hits,
+        None,
+    )
+    metrics = model._extra_position_metrics(
+        bsz=bsz,
+        n_blocks=n_blocks,
+        target_ids=target_ids,
+        binary_weights=binary_weights,
+        count_per_position=count_per_position,
+    )
+
+    expected_backbone = base_hits.view(bsz, n_blocks, block_size).bool() & (
+        binary_weights > 0.5)
+    expected_backbone_acc_pp = (
+        expected_backbone.float().sum(dim=(0, 1))
+        / count_per_position.clamp(min=1.0)
+    )
+    torch.testing.assert_close(
+        metrics["backbone_acc_pp"], expected_backbone_acc_pp)
+    assert not torch.equal(masked_correct, expected_backbone)
+    assert not argmax_calls

@@ -92,11 +92,23 @@ class DominoModel(DFlashModel):
         if not 0.0 <= lambda_base <= 1.0:
             raise ValueError("Domino lambda_base must be a finite number in [0, 1]")
         self.lambda_base = lambda_base
+        self._last_ce_hits = None
+        self._last_corrected_hits = None
+        self._last_backbone_hits = None
 
     def _ce_per_token(self, flat_logits, flat_targets):
         if use_fused_ce(flat_logits, flat_targets):
-            return ce_from_logits(flat_logits, flat_targets)[0]
+            ce, hits = ce_from_logits(flat_logits, flat_targets)
+            self._last_ce_hits = hits
+            return ce
+        self._last_ce_hits = None
         return super()._ce_per_token(flat_logits, flat_targets)
+
+    def _accuracy_correct(self, flat_logits, flat_targets):
+        hits = self._last_corrected_hits
+        if hits is not None and hits.numel() == flat_targets.numel():
+            return hits.bool()
+        return super()._accuracy_correct(flat_logits, flat_targets)
 
     def _training_loss(
         self,
@@ -119,6 +131,7 @@ class DominoModel(DFlashModel):
         )
         # The retained CE path supplies the reduction-ready per-token values for
         # both the corrected and backbone-only predictions.
+        self._last_ce_hits = None
         _, corrected_per_token, _ = super()._training_loss(
             logits=corrected_logits,
             draft_hidden=draft_hidden,
@@ -131,6 +144,8 @@ class DominoModel(DFlashModel):
             input_ids=input_ids,
             anchor_positions=anchor_positions,
         )
+        corrected_hits = self._last_ce_hits
+        self._last_ce_hits = None
         _, base_per_token, _ = super()._training_loss(
             logits=base_logits,
             draft_hidden=draft_hidden,
@@ -143,6 +158,10 @@ class DominoModel(DFlashModel):
             input_ids=input_ids,
             anchor_positions=anchor_positions,
         )
+        base_hits = self._last_ce_hits
+        self._last_ce_hits = None
+        self._last_corrected_hits = corrected_hits
+        self._last_backbone_hits = base_hits
         lambda_base = self.lambda_base
         loss_per_token = (
             (1.0 - lambda_base) * corrected_per_token + lambda_base * base_per_token
@@ -155,11 +174,17 @@ class DominoModel(DFlashModel):
         }
         if self.collect_extra_position_metrics:
             # Keep the same-forward backbone values for evaluation; the mixed
-            # loss and corrected reporting branch are unchanged.
-            self._last_backbone_report = (base_per_token.detach(), base_logits.detach())
+            # loss and corrected reporting branch are unchanged. Fused hits let
+            # us drop the full backbone logits instead of recomputing argmax.
+            self._last_backbone_report = (
+                base_per_token.detach(),
+                base_hits,
+                None if base_hits is not None else base_logits.detach(),
+            )
         else:
             # Never retain the last evaluation logits across training.
             self._last_backbone_report = None
+            self._last_backbone_hits = None
         # Report the corrected objective's per-position value; accuracy uses the
         # corrected logits as well.
         return loss_per_token, corrected_per_token, corrected_logits
@@ -175,15 +200,20 @@ class DominoModel(DFlashModel):
     ):
         if not self.collect_extra_position_metrics or self._last_backbone_report is None:
             return {}
-        base_per_token, base_logits = self._last_backbone_report
+        base_per_token, base_hits, base_logits = self._last_backbone_report
         try:
             block_size = self.block_size
             base_loss_pp = base_per_token.reshape(bsz, n_blocks, block_size)
-            vocab_size = base_logits.size(-1)
-            base_pred = base_logits.reshape(-1, vocab_size).argmax(-1)
-            correct = (base_pred.view(bsz, n_blocks, block_size) == target_ids) & (
-                binary_weights > 0.5
-            )
+            if base_hits is not None:
+                correct = base_hits.view(bsz, n_blocks, block_size).bool() & (
+                    binary_weights > 0.5
+                )
+            else:
+                vocab_size = base_logits.size(-1)
+                base_pred = base_logits.reshape(-1, vocab_size).argmax(-1)
+                correct = (
+                    base_pred.view(bsz, n_blocks, block_size) == target_ids
+                ) & (binary_weights > 0.5)
             safe_count = count_per_position.clamp(min=1.0)
             loss_pp = (base_loss_pp * binary_weights).sum(dim=(0, 1)) / safe_count
             acc_pp = correct.float().sum(dim=(0, 1)) / safe_count
