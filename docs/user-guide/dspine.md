@@ -93,14 +93,16 @@ loss matched exactly and the full parameter-gradient relative L2 delta was
 
 Reusing the tiled epilogue's per-row teacher log-sum-exp for the candidate mass
 removes that tensor. A fresh run of the same script (same shape and H100 PCIe)
-measured:
+at source revision `df0ac31` (this PR) measured:
 
 | Cell | Median | Peak extra |
 | --- | ---: | ---: |
 | PyTorch L1 path | 48.64 ms | 6.44 GB |
 | Tiled L1 + log-sum-exp mass | 46.28 ms | 2.35 GB |
 
-Loss matched exactly and the full parameter-gradient relative L2 delta was
+The Python 3.11.18, CUDA 13.0, torch 2.13.0+cu130 and Triton 3.7.1 versions
+are the same as the preceding run. Loss matched exactly and the full
+parameter-gradient relative L2 delta was
 `1.3e-4`. The fused cell is about 1.05x faster in this run and uses about
 4.08 GB less peak extra than the PyTorch path, roughly 1.75 GB below the
 tiled-L1-only cell above. Timing varies between runs; the memory reduction is
