@@ -38,6 +38,8 @@ and key/value-side) and never needs atomics.
 from __future__ import annotations
 
 import math
+import numbers
+from functools import lru_cache
 
 import torch
 
@@ -62,33 +64,100 @@ def _next_power_of_2(value: int) -> int:
 # key/value-side backward, so the key tile stays smaller than the query tile.
 # ``_DKDV_GROUP`` bounds the head-reduction workspace: each program owns
 # ``num_heads / GROUP`` partial latent-gradient tensors instead of one per head.
-_FWD_TILE_M = 32
-_FWD_TILE_N = 64
+_FWD_CANDIDATES = ((32, 64), (32, 32), (16, 64), (16, 32), (16, 16))
+_DQ_CANDIDATES = ((16, 64), (16, 32), (16, 16))
+_DKDV_CANDIDATES = ((64, 32), (32, 32), (32, 16), (16, 32), (16, 16))
 _FWD_WARPS = 4
 _FWD_STAGES = 2
-_DQ_TILE_M = 16
-_DQ_TILE_N = 64
 _DQ_WARPS = 4
 _DQ_STAGES = 2
-_DKDV_TILE_M = 64
-_DKDV_TILE_N = 32
 _DKDV_WARPS = 4
 _DKDV_STAGES = 2
 _DKDV_GROUP = 8
 
 
-def _tile_sizes(
-    key_dim: int,
-    rope_dim: int,
-    block_m: int,
-    block_n: int,
+@lru_cache(maxsize=None)
+def _shared_memory_limit_for_index(index: int) -> int:
+    props = torch.cuda.get_device_properties(index)
+    limit = getattr(props, "shared_memory_per_block_optin", None)
+    if not limit:
+        limit = getattr(props, "shared_memory_per_block", 0)
+    if not limit:
+        raise RuntimeError("cannot determine the CUDA shared-memory limit")
+    return int(limit)
+
+
+def _shared_memory_limit(device: torch.device) -> int:
+    """Return the opt-in shared-memory limit for one CUDA device."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return _shared_memory_limit_for_index(index)
+
+
+def _fwd_shared_bytes(block_m: int, block_n: int, block_k: int, block_dr: int) -> int:
+    return (
+        block_m * block_k
+        + block_n * block_k
+        + block_m * block_dr
+        + block_n * block_dr
+    ) * 2 + 6 * 1024
+
+
+def _dq_shared_bytes(block_m: int, block_n: int, block_k: int, block_dr: int) -> int:
+    return (
+        block_m * block_k
+        + block_n * block_k
+        + block_m * block_dr
+        + block_n * block_dr
+    ) * 2 + 20 * 1024
+
+
+def _dkdv_shared_bytes(block_m: int, block_n: int, block_k: int, block_dr: int) -> int:
+    # The key/value-side kernel keeps both the query and output tiles live.
+    return (
+        2 * block_m * block_k
+        + block_n * block_k
+        + block_m * block_dr
+        + block_n * block_dr
+    ) * 2 + 8 * 1024
+
+
+def _select_tile_sizes(
+    candidates: tuple[tuple[int, int], ...],
+    estimate,
+    block_k: int,
+    block_dr: int,
     query_len: int,
-) -> tuple[int, int, int, int]:
-    block_k = max(16, _next_power_of_2(key_dim))
-    block_dr = max(16, _next_power_of_2(rope_dim))
-    # A long configured query tile is wasted on short draft blocks.
-    block_m = max(16, min(block_m, _next_power_of_2(query_len)))
-    return block_m, block_n, block_k, block_dr
+    device: torch.device,
+    *,
+    limit: int | None = None,
+) -> tuple[int, int]:
+    """Pick the largest candidate tile that fits the device shared memory."""
+    if limit is None:
+        limit = _shared_memory_limit(device)
+    query_cap = max(16, _next_power_of_2(query_len))
+    seen = set()
+    for candidate_m, candidate_n in candidates:
+        block_m = max(16, min(candidate_m, query_cap))
+        block_n = max(16, candidate_n)
+        if (block_m, block_n) in seen:
+            continue
+        seen.add((block_m, block_n))
+        if estimate(block_m, block_n, block_k, block_dr) <= limit:
+            return block_m, block_n
+    raise RuntimeError(
+        "fused absorbed MLA does not fit this device's shared memory "
+        f"(key_dim={block_k}, rope_dim={block_dr}, limit={limit} bytes); "
+        "use the dense reference or a GPU with more shared memory"
+    )
+
+
+def _validate_softmax_scale(softmax_scale) -> float:
+    if isinstance(softmax_scale, bool) or not isinstance(softmax_scale, numbers.Real):
+        raise ValueError("softmax_scale must be positive and finite")
+    value = float(softmax_scale)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("softmax_scale must be positive and finite")
+    return value
 
 
 def _dkdv_group(num_heads: int, preferred: int | None = None) -> int:
@@ -526,6 +595,7 @@ def _require_fused_support(tensor: torch.Tensor) -> None:
 class _AbsorbedMLAFusedCore(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q_lat, q_rope, compressed_kv, k_rope, softmax_scale):
+        softmax_scale = _validate_softmax_scale(softmax_scale)
         _require_fused_support(q_lat)
         for name, tensor in (
             ("q_rope", q_rope),
@@ -559,8 +629,15 @@ class _AbsorbedMLAFusedCore(torch.autograd.Function):
             device=q_lat.device,
             dtype=torch.float32,
         )
-        block_m, block_n, block_k, block_dr = _tile_sizes(
-            key_dim, rope_dim, _FWD_TILE_M, _FWD_TILE_N, query_len
+        block_k = max(16, _next_power_of_2(key_dim))
+        block_dr = max(16, _next_power_of_2(rope_dim))
+        block_m, block_n = _select_tile_sizes(
+            _FWD_CANDIDATES,
+            _fwd_shared_bytes,
+            block_k,
+            block_dr,
+            query_len,
+            q_lat.device,
         )
         grid = (triton.cdiv(query_len, block_m), batch * num_heads)
         with torch.cuda.device(q_lat.device):
@@ -617,8 +694,15 @@ class _AbsorbedMLAFusedCore(torch.autograd.Function):
         d_i = (grad_output.float() * output.float()).sum(-1)
         grad_q_lat = torch.empty_like(q_lat)
         grad_q_rope = torch.empty_like(q_rope)
-        dq_m, dq_n, dq_k, dq_dr = _tile_sizes(
-            key_dim, rope_dim, _DQ_TILE_M, _DQ_TILE_N, query_len
+        dq_k = max(16, _next_power_of_2(key_dim))
+        dq_dr = max(16, _next_power_of_2(rope_dim))
+        dq_m, dq_n = _select_tile_sizes(
+            _DQ_CANDIDATES,
+            _dq_shared_bytes,
+            dq_k,
+            dq_dr,
+            query_len,
+            q_lat.device,
         )
 
         grid_m = (triton.cdiv(query_len, dq_m), batch * num_heads)
@@ -665,8 +749,15 @@ class _AbsorbedMLAFusedCore(torch.autograd.Function):
                 num_stages=_DQ_STAGES,
             )
 
-        dk_m, dk_n, dk_k, dk_dr = _tile_sizes(
-            key_dim, rope_dim, _DKDV_TILE_M, _DKDV_TILE_N, query_len
+        dk_k = max(16, _next_power_of_2(key_dim))
+        dk_dr = max(16, _next_power_of_2(rope_dim))
+        dk_m, dk_n = _select_tile_sizes(
+            _DKDV_CANDIDATES,
+            _dkdv_shared_bytes,
+            dk_k,
+            dk_dr,
+            query_len,
+            q_lat.device,
         )
         group = _dkdv_group(num_heads)
         num_groups = num_heads // group
@@ -748,8 +839,9 @@ def fused_absorbed_mla_core(
     ``softmax_scale`` is required because the core cannot recover
     ``qk_nope_head_dim`` from the latent width alone.
     """
+    softmax_scale = _validate_softmax_scale(softmax_scale)
     return _AbsorbedMLAFusedCore.apply(
-        q_lat, q_rope, compressed_kv, k_rope, float(softmax_scale)
+        q_lat, q_rope, compressed_kv, k_rope, softmax_scale
     )
 
 
@@ -804,10 +896,11 @@ def fused_absorbed_mla_attention(
     )
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(qk_nope_head_dim + qk_rope_head_dim)
+    softmax_scale = _validate_softmax_scale(softmax_scale)
 
     q_lat = torch.einsum("bshn,hnk->bshk", q_nope, w_uk)
     out_latent = _AbsorbedMLAFusedCore.apply(
-        q_lat, q_rope, compressed_kv, k_rope, float(softmax_scale)
+        q_lat, q_rope, compressed_kv, k_rope, softmax_scale
     )
     output = torch.einsum("bshk,hvk->bshv", out_latent, w_uv)
     return output.reshape(batch, query_len, num_heads * inferred_v_head_dim)

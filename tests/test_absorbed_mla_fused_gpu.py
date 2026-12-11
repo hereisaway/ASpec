@@ -62,6 +62,7 @@ def _run_grads(fn, tensors):
         dict(batch=1, query=7, key=41, heads=3),
         dict(batch=2, query=33, key=100, heads=8, latent=64),
         dict(batch=1, query=70, key=200, heads=4, latent=128),
+        dict(batch=1, query=8, key=41, heads=32, latent=32),
     ],
 )
 def test_fused_forward_and_gradients_match_reference(shape):
