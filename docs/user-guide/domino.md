@@ -293,17 +293,19 @@ does:
 
 | Cell | Median | Peak extra |
 | --- | ---: | ---: |
-| PyTorch BF16 fallback (`F.cross_entropy`) | 15.74 ms | 2.32 GB |
-| PyTorch FP32 numerical oracle | 51.90 ms | 4.64 GB |
-| Materialized corrected + two tiled CE | 23.53 ms | 2.32 GB |
-| `parts_ce_from_logits` | 5.88 ms | 1.12 GB |
+| PyTorch BF16 fallback (`F.cross_entropy`) | 13.39 ms | 2.32 GiB |
+| PyTorch FP32 numerical oracle | 23.85 ms | 4.64 GiB |
+| Materialized corrected + two tiled CE | 10.82 ms | 2.32 GiB |
+| `parts_ce_from_logits` | 3.45 ms | 1.12 GiB |
 
-The parts epilogue is about 4.0x the materialized tiled path and uses about
-1.2 GB less peak extra in that run; loss matched the FP32 oracle exactly and the
-full parameter-gradient relative L2 delta was `3.5e-5`. Timing varies between
-runs, but the memory reduction and the gap to the materialized path were stable.
-This isolates the loss epilogue; it excludes the Draft backbone, Target
-inference, transport, optimizer, convergence, acceptance and serving throughput.
+The parts epilogue is about 3.1x the materialized tiled path and uses about
+1.20 GiB less peak extra. Loss matched the FP32 oracle exactly; the elementwise
+gradient relative L2 against that oracle was `2.5e-3` for `base` and `2.4e-7`
+for `delta`, within the benchmark's `1e-2` gradient tolerance. These are the
+medians from one invocation of the script; the timing samples are the `--iters`
+repeats inside that run, so run-to-run variation is not measured here. This
+isolates the loss epilogue; it excludes the Draft backbone, Target inference,
+transport, optimizer, convergence, acceptance and serving throughput.
 
 ## Minimal numerical use
 

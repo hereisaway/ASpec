@@ -366,13 +366,17 @@ if not _triton_unavailable():
         d = tl.load(D + delta_row * V + cols, mask=mask & suffix, other=0.0).to(tl.float32)
         zc = (z + d).to(tl.bfloat16).to(tl.float32)
 
+        scale_base = tl.load(ScaleBase + row)
         probs = tl.exp((z - tl.load(RowMaxBase + row)) - tl.load(LogTotalBase + row))
         probs = tl.where(cols == target, probs - 1.0, probs)
-        dbase = probs * tl.load(ScaleBase + row)
+        # An unused branch can still hold NaN statistics; do not let its zero
+        # upstream scale turn into 0 * NaN and poison the other branch.
+        dbase = tl.where(scale_base == 0.0, 0.0, probs * scale_base)
+        scale_corrected = tl.load(ScaleCorrected + row)
         probs = tl.exp((zc - tl.load(RowMaxCorrected + row))
                        - tl.load(LogTotalCorrected + row))
         probs = tl.where(cols == target, probs - 1.0, probs)
-        dcorr = probs * tl.load(ScaleCorrected + row)
+        dcorr = tl.where(scale_corrected == 0.0, 0.0, probs * scale_corrected)
         tl.store(DZ + row * V + cols, (dbase + dcorr).to(tl.bfloat16), mask=mask)
         tl.store(DD + delta_row * V + cols, dcorr.to(tl.bfloat16), mask=mask & suffix)
 
@@ -487,20 +491,29 @@ def use_parts_ce(
     ``block_size``; ``delta`` holds only the corrected suffix rows in block
     order, ``[(rows // block_size) * suffix_len, vocab]``.
     """
-    if not use_fused_ce(base_logits, targets):
+    # Validate the layout before the modulo; block_size=0 would otherwise raise
+    # ZeroDivisionError and suffix_start<0 would map delta rows past the kernel.
+    # Keeping these checks device-independent lets the CPU contract tests cover
+    # the same shape predicate as the gated GPU path.
+    if block_size <= 0 or not 0 <= suffix_start < block_size:
+        return False
+    if base_logits.ndim != 2 or base_logits.shape[0] % block_size != 0:
         return False
     suffix_len = block_size - suffix_start
-    if suffix_len <= 0 or base_logits.shape[0] % block_size != 0:
-        return False
     expected_delta_rows = (base_logits.shape[0] // block_size) * suffix_len
-    return (
+    if not (
         delta.is_cuda
         and delta.device == base_logits.device
         and delta.dtype is base_logits.dtype
         and delta.ndim == 2
         and delta.shape == (expected_delta_rows, base_logits.shape[1])
         and delta.is_contiguous()
-        and (base_logits.shape[0] + delta.shape[0]) * base_logits.shape[1] * 2
+    ):
+        return False
+    if not use_fused_ce(base_logits, targets):
+        return False
+    return (
+        (base_logits.shape[0] + delta.shape[0]) * base_logits.shape[1] * 2
         <= _DLOGITS_BUDGET_BYTES
     )
 

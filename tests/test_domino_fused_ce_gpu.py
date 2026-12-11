@@ -160,6 +160,40 @@ def test_parts_ce_rejects_bad_delta_shape():
             base, delta, targets, suffix_start=1, block_size=16)
 
 
+def test_parts_ce_rejects_wrong_delta_vocab():
+    base, targets = _tensors(128, 4097, seed=63)
+    delta = torch.randn(
+        (128 // 16) * 15, 8193, device="cuda", dtype=torch.bfloat16)
+    assert not use_parts_ce(base, delta, targets, suffix_start=1, block_size=16)
+    with pytest.raises(ValueError):
+        parts_ce_from_logits(
+            base, delta, targets, suffix_start=1, block_size=16)
+
+
+def test_parts_ce_unused_corrected_branch_does_not_poison_base_gradient():
+    block_size, suffix_start = 16, 1
+    rows, vocab = 64, 4097
+    base, targets = _tensors(rows, vocab, seed=71)
+    delta = torch.randn(
+        (rows // block_size) * (block_size - suffix_start), vocab,
+        device="cuda", dtype=torch.bfloat16)
+    delta[0] = float("nan")
+
+    ref_base = base.detach().clone().requires_grad_(True)
+    ref_nll, _ = ce_from_logits(ref_base, targets)
+    ref_nll.sum().backward()
+
+    parts_base = base.detach().clone().requires_grad_(True)
+    parts_delta = delta.detach().clone().requires_grad_(True)
+    base_nll, _, _, _ = parts_ce_from_logits(
+        parts_base, parts_delta, targets,
+        suffix_start=suffix_start, block_size=block_size)
+    base_nll.sum().backward()
+
+    assert torch.isfinite(parts_base.grad).all()
+    _assert_gradient_close(parts_base.grad, ref_base.grad, "base-only parts")
+
+
 def test_parts_ce_allows_short_delta_table():
     block_size, suffix_start = 16, 1
     base, targets = _tensors(64, 4097, seed=62)

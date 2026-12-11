@@ -10,8 +10,10 @@ Torch's BF16 ``F.cross_entropy`` over the same logits; the fused cell materializ
 the corrected logits and runs two tiled ``ce_from_logits`` calls, while the parts
 cell adds the suffix delta inside one tiled epilogue.
 
-The run fails when a fused loss or gradient fingerprint moves away from the FP32
-oracle, so the timings always describe the same objective.
+The run fails when a fused loss or an elementwise gradient relative-L2 error
+moves away from the FP32 oracle, so the timings always describe the same
+objective. Gradient differences are computed in a separate pass outside the
+timed and peak-memory windows.
 """
 
 from __future__ import annotations
@@ -33,6 +35,9 @@ from aspec.models.ops.fused_ce import (
 )
 
 _PARITY_TOL = 1e-3
+# BF16 fused gradients versus an FP32 softmax oracle keep a small elementwise
+# gap even when the loss and scalar gradient norm match exactly.
+_GRAD_PARITY_TOL = 1e-2
 
 
 def _summary(values):
@@ -191,6 +196,37 @@ def _run_cell(name, args, inputs, loss_fn):
     }
 
 
+def _relative_gradient_error(args, inputs):
+    base, delta, targets, weights = inputs
+    oracle_base = base.detach().clone().requires_grad_(True)
+    oracle_delta = delta.detach().clone().requires_grad_(True)
+    oracle_loss = _oracle_loss(
+        oracle_base, oracle_delta, targets, weights, args.lambda_base,
+        args.suffix_start, args.block_size)
+    oracle_loss.backward()
+    oracle_base_grad = oracle_base.grad.detach().float().clone()
+    oracle_delta_grad = oracle_delta.grad.detach().float().clone()
+    del oracle_base, oracle_delta, oracle_loss
+
+    parts_base = base.detach().clone().requires_grad_(True)
+    parts_delta = delta.detach().clone().requires_grad_(True)
+    parts_loss = _parts_loss(
+        parts_base, parts_delta, targets, weights, args.lambda_base,
+        args.suffix_start, args.block_size)
+    parts_loss.backward()
+    base_error = (
+        (parts_base.grad.float() - oracle_base_grad).norm()
+        / oracle_base_grad.norm().clamp_min(1e-12)
+    )
+    delta_error = (
+        (parts_delta.grad.float() - oracle_delta_grad).norm()
+        / oracle_delta_grad.norm().clamp_min(1e-12)
+    )
+    del parts_base, parts_delta, parts_loss
+    torch.cuda.empty_cache()
+    return float(base_error), float(delta_error)
+
+
 def main():
     args = _arguments()
     if not torch.cuda.is_available():
@@ -215,6 +251,10 @@ def main():
         torch.cuda.empty_cache()
         results.append(_run_cell(name, args, inputs, loss_fn))
         torch.cuda.synchronize()
+
+    # Elementwise gradient parity, outside the timed and peak-memory windows.
+    torch.cuda.empty_cache()
+    parts_base_grad_rel, parts_delta_grad_rel = _relative_gradient_error(args, inputs)
 
     by_cell = {result["cell"]: result for result in results}
     reference = by_cell["reference"]
@@ -280,10 +320,13 @@ def main():
             "fused_vs_oracle_grad_norm_rel_delta": fused_grad_rel,
             "parts_vs_oracle_loss_rel_delta": parts_loss_rel,
             "parts_vs_oracle_grad_norm_rel_delta": parts_grad_rel,
+            "parts_vs_oracle_base_grad_rel_l2": parts_base_grad_rel,
+            "parts_vs_oracle_delta_grad_rel_l2": parts_delta_grad_rel,
             "reference_vs_oracle_loss_rel_delta": reference_loss_rel,
             "reference_vs_oracle_grad_norm_rel_delta": reference_grad_rel,
         },
         "parity_tolerance": _PARITY_TOL,
+        "gradient_parity_tolerance": _GRAD_PARITY_TOL,
     }
     text = json.dumps(report, indent=2, sort_keys=True)
     print(text)
@@ -293,12 +336,13 @@ def main():
         fused_loss_rel <= _PARITY_TOL
         and fused_grad_rel <= _PARITY_TOL
         and parts_loss_rel <= _PARITY_TOL
-        and parts_grad_rel <= _PARITY_TOL
+        and parts_base_grad_rel <= _GRAD_PARITY_TOL
+        and parts_delta_grad_rel <= _GRAD_PARITY_TOL
     ):
         raise SystemExit(
-            f"fused/parts loss or gradient fingerprint diverged from the FP32 "
-            f"oracle beyond {_PARITY_TOL:g}; the timings in {args.out} do not "
-            f"describe the same objective"
+            f"fused/parts loss or elementwise gradient relative-L2 diverged from "
+            f"the FP32 oracle beyond the documented tolerances; the timings in "
+            f"{args.out} do not describe the same objective"
         )
 
 

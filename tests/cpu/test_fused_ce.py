@@ -53,6 +53,18 @@ def test_parts_contract_rejects_bad_delta_shape():
         base, wrong_vocab, targets, suffix_start=1, block_size=16)
 
 
+def test_parts_contract_rejects_invalid_suffix_layout():
+    base = _logits()
+    delta = _logits(rows=60)
+    targets = torch.zeros(64, dtype=torch.int64)
+    assert not use_parts_ce(
+        base, delta, targets, suffix_start=-1, block_size=16)
+    assert not use_parts_ce(
+        base, delta, targets, suffix_start=16, block_size=16)
+    assert not use_parts_ce(
+        base, delta, targets, suffix_start=1, block_size=0)
+
+
 def test_contract_rejects_wrong_targets_and_layout():
     logits = _logits()
     assert not use_fused_ce(logits, torch.zeros(64, dtype=torch.int32))
