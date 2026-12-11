@@ -262,10 +262,11 @@ if _HAS_TRITON:
 
             scores = tl.dot(q_lat, tl.trans(c))
             scores += tl.dot(q_rope, tl.trans(kr))
-            scores = scores * scale
-            scores = tl.where(mask_n[None, :], scores, -1.0e30)
+            scores = tl.minimum(tl.maximum(scores * scale, -1.0e30), 1.0e30)
+            scores = tl.where(mask_n[None, :], scores, float("-inf"))
 
             m_new = tl.maximum(m_i, tl.max(scores, 1))
+            m_new = tl.where(m_new > float("-inf"), m_new, 0.0)
             alpha = tl.exp(m_i - m_new)
             probs = tl.exp(scores - m_new[:, None])
             l_i = l_i * alpha + tl.sum(probs, 1)
@@ -401,8 +402,8 @@ if _HAS_TRITON:
 
             scores = tl.dot(q_lat, tl.trans(c))
             scores += tl.dot(q_rope, tl.trans(kr))
-            scores = scores * scale
-            scores = tl.where(mask_n[None, :], scores, -1.0e30)
+            scores = tl.minimum(tl.maximum(scores * scale, -1.0e30), 1.0e30)
+            scores = tl.where(mask_n[None, :], scores, float("-inf"))
             probs = tl.exp(scores - lse[:, None])
             probs = tl.where(mask_m[:, None] & mask_n[None, :], probs, 0.0)
 
@@ -555,8 +556,8 @@ if _HAS_TRITON:
 
                 scores = tl.dot(q_lat, tl.trans(c))
                 scores += tl.dot(q_rope, tl.trans(kr))
-                scores = scores * scale
-                scores = tl.where(mask_n[None, :], scores, -1.0e30)
+                scores = tl.minimum(tl.maximum(scores * scale, -1.0e30), 1.0e30)
+                scores = tl.where(mask_n[None, :], scores, float("-inf"))
                 probs = tl.exp(scores - lse[:, None])
                 probs = tl.where(mask_m[:, None] & mask_n[None, :], probs, 0.0)
 
@@ -622,6 +623,30 @@ class _AbsorbedMLAFusedCore(torch.autograd.Function):
         batch, query_len, num_heads, key_dim = q_lat.shape
         key_len = compressed_kv.size(1)
         rope_dim = q_rope.size(-1)
+        if batch * num_heads > 65535:
+            raise ValueError(
+                "fused absorbed MLA batch * heads exceeds the CUDA grid.y limit"
+            )
+
+        block_k = max(16, _next_power_of_2(key_dim))
+        block_dr = max(16, _next_power_of_2(rope_dim))
+        if any(ctx.needs_input_grad):
+            _select_tile_sizes(
+                _DQ_CANDIDATES,
+                _dq_shared_bytes,
+                block_k,
+                block_dr,
+                query_len,
+                q_lat.device,
+            )
+            _select_tile_sizes(
+                _DKDV_CANDIDATES,
+                _dkdv_shared_bytes,
+                block_k,
+                block_dr,
+                query_len,
+                q_lat.device,
+            )
 
         output = torch.empty_like(q_lat)
         lse = torch.empty(
@@ -629,8 +654,6 @@ class _AbsorbedMLAFusedCore(torch.autograd.Function):
             device=q_lat.device,
             dtype=torch.float32,
         )
-        block_k = max(16, _next_power_of_2(key_dim))
-        block_dr = max(16, _next_power_of_2(rope_dim))
         block_m, block_n = _select_tile_sizes(
             _FWD_CANDIDATES,
             _fwd_shared_bytes,

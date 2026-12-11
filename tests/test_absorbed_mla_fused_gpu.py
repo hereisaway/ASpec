@@ -131,15 +131,41 @@ def test_fused_core_matches_float32_reference_at_latent_512():
         assert _relative_error(actual_grad, expected_grad) < 3e-2
 
 
-def test_fused_core_rejects_cpu_tensors():
-    if not fused_ops._HAS_TRITON:
-        pytest.skip("triton is not installed")
-    tensor = torch.zeros(1, 2, 1, 16)
-    with pytest.raises(RuntimeError, match="CUDA"):
+def test_fused_core_preflights_backward_tiles(monkeypatch):
+    monkeypatch.setattr(fused_ops, "_shared_memory_limit", lambda device: 101376)
+    q_lat, q_rope, compressed_kv, k_rope = _make_core_tensors(
+        query=64, key=64, heads=2, latent=1024, rope=128
+    )
+    for tensor in (q_lat, q_rope, compressed_kv, k_rope):
+        tensor.requires_grad_(True)
+    with pytest.raises(RuntimeError, match="shared memory"):
         fused_ops.fused_absorbed_mla_core(
-            tensor, tensor, torch.zeros(1, 2, 16), torch.zeros(1, 2, 16),
-            softmax_scale=0.1,
+            q_lat, q_rope, compressed_kv, k_rope, softmax_scale=0.1
         )
+
+
+def test_fused_core_rejects_grid_y_overflow():
+    q_lat, q_rope, compressed_kv, k_rope = _make_core_tensors(
+        batch=2048, query=1, key=1, heads=32, latent=16, rope=16
+    )
+    with pytest.raises(ValueError, match="grid"):
+        fused_ops.fused_absorbed_mla_core(
+            q_lat, q_rope, compressed_kv, k_rope, softmax_scale=0.1
+        )
+
+
+def test_fused_core_extreme_scale_keeps_real_key():
+    q_lat = torch.ones(1, 1, 1, 16, device="cuda", dtype=torch.bfloat16)
+    q_rope = torch.zeros(1, 1, 1, 16, device="cuda", dtype=torch.bfloat16)
+    compressed_kv = -torch.ones(1, 1, 16, device="cuda", dtype=torch.bfloat16)
+    k_rope = torch.zeros(1, 1, 16, device="cuda", dtype=torch.bfloat16)
+    output = fused_ops.fused_absorbed_mla_core(
+        q_lat, q_rope, compressed_kv, k_rope, softmax_scale=1e31
+    )
+    assert torch.isfinite(output).all()
+    torch.testing.assert_close(
+        output, compressed_kv.view(1, 1, 1, 16), rtol=0, atol=0
+    )
 
 
 def test_fused_rejects_dense_mask():

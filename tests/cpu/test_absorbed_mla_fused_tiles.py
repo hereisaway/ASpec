@@ -99,3 +99,16 @@ def test_fused_attention_rejects_invalid_softmax_scale(softmax_scale):
             torch.zeros(7, 4),
             softmax_scale=softmax_scale,
         )
+
+
+@pytest.mark.skipif(not fused_ops._HAS_TRITON, reason="triton is not installed")
+def test_fused_core_rejects_cpu_tensors():
+    tensor = torch.zeros(1, 2, 1, 16)
+    with pytest.raises(RuntimeError, match="CUDA"):
+        fused_ops.fused_absorbed_mla_core(
+            tensor,
+            tensor,
+            torch.zeros(1, 2, 16),
+            torch.zeros(1, 2, 16),
+            softmax_scale=0.1,
+        )

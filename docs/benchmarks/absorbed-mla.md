@@ -50,9 +50,11 @@ numerical policies for a fused kernel are not covered.
 
 `tools/performance/bench_absorbed_mla.py` measures forward+backward at the attention
 boundary for one layer: BF16, `B=1`, `H=32`, `Dn=128`, `Dr=64`, `Dv=128`,
-`K=512`, context 4096, block 7. It compares the retained fused-SDPA path, an
-explicit-softmax materialized path (same logits materialization as absorbed) and
-the absorbed path. No mask, `o_proj`, Target capture or optimizer step is included.
+`K=512`, context 4096, block 7. It compares backend-selected SDPA
+(`torch.nn.functional.scaled_dot_product_attention` without forcing a backend),
+an explicit-softmax materialized path (same logits materialization as absorbed)
+and the absorbed path. The reported run does not record which SDPA backend was
+selected. No mask, `o_proj`, Target capture or optimizer step is included.
 
 Measured on 8x H100 PCIe 80GB, driver 580.126.09, PyTorch 2.13.0+cu130, BF16,
 warmup 1, 3 runs, median. Peak memory is `torch.cuda.max_memory_allocated()` for
@@ -71,14 +73,15 @@ round's order and the per-round timings and peaks in the JSON result.
 Reproduce with:
 
 ```bash
-env -u LD_LIBRARY_PATH CUDA_VISIBLE_DEVICES=1 \
+env -u LD_LIBRARY_PATH CUDA_VISIBLE_DEVICES=0 \
   python -m tools.performance.bench_absorbed_mla \
   --context-length 4096 --num-anchors 512 --block-size 7 \
   --warmup 1 --runs 3 --result /tmp/absorbed-mla.json
 ```
 
-Keep the raw JSON outside the source tree. `LD_LIBRARY_PATH` was unset only to
-select this PyTorch build's bundled cuDNN on the measurement host.
+Substitute an available GPU ordinal. Keep the raw JSON outside the source tree.
+`LD_LIBRARY_PATH` was unset only to select this PyTorch build's bundled cuDNN on
+the measurement host.
 
 ## Result and recommendation
 
