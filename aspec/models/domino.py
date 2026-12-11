@@ -175,6 +175,9 @@ class DominoModel(DFlashModel):
                 corrected_logits = self.draft_model.apply_correction(
                     base_logits, delta
                 )
+                # The fallback CE calls below no longer read the raw delta; drop
+                # its storage before they materialize per-branch intermediates.
+                del delta, flat_delta
             else:
                 corrected_logits = self.draft_model.correct_logits(
                     draft_hidden, base_logits, input_ids, anchor_positions

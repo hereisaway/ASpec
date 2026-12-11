@@ -332,7 +332,7 @@ if not _triton_unavailable():
         tl.store(NllCorrected + row, nll)
         tl.store(HitsCorrected + row, hit)
 
-    @triton.jit(do_not_specialize=["V"])
+    @triton.jit(do_not_specialize=["V", "ActiveBase", "ActiveCorrected"])
     def _parts_dlogits(
         Z,
         D,
@@ -346,6 +346,8 @@ if not _triton_unavailable():
         DZ,
         DD,
         V,
+        ActiveBase,
+        ActiveCorrected,
         TILES: tl.constexpr,
         BLOCK_N: tl.constexpr,
         SUFFIX_START: tl.constexpr,
@@ -369,14 +371,15 @@ if not _triton_unavailable():
         scale_base = tl.load(ScaleBase + row)
         probs = tl.exp((z - tl.load(RowMaxBase + row)) - tl.load(LogTotalBase + row))
         probs = tl.where(cols == target, probs - 1.0, probs)
-        # An unused branch can still hold NaN statistics; do not let its zero
-        # upstream scale turn into 0 * NaN and poison the other branch.
-        dbase = tl.where(scale_base == 0.0, 0.0, probs * scale_base)
+        # Only a branch whose output was never consumed is skipped. A branch
+        # that participates with a zero upstream weight must still propagate a
+        # NaN row exactly like the reference CE backward (0 * NaN = NaN).
+        dbase = tl.where(ActiveBase != 0, probs * scale_base, 0.0)
         scale_corrected = tl.load(ScaleCorrected + row)
         probs = tl.exp((zc - tl.load(RowMaxCorrected + row))
                        - tl.load(LogTotalCorrected + row))
         probs = tl.where(cols == target, probs - 1.0, probs)
-        dcorr = tl.where(scale_corrected == 0.0, 0.0, probs * scale_corrected)
+        dcorr = tl.where(ActiveCorrected != 0, probs * scale_corrected, 0.0)
         tl.store(DZ + row * V + cols, (dbase + dcorr).to(tl.bfloat16), mask=mask)
         tl.store(DD + delta_row * V + cols, dcorr.to(tl.bfloat16), mask=mask & suffix)
 
@@ -594,6 +597,9 @@ class _PartsCEFromLogits(torch.autograd.Function):
         )
         ctx.suffix_start = suffix_start
         ctx.block_size = block_size
+        # Keep unused outputs' gradients as None so backward can tell a truly
+        # unused branch from one that participates with zero per-row weight.
+        ctx.set_materialize_grads(False)
         ctx.mark_non_differentiable(hits_base, hits_corrected)
         return nll_base, hits_base, nll_corrected, hits_corrected
 
@@ -606,6 +612,8 @@ class _PartsCEFromLogits(torch.autograd.Function):
          row_max_corrected, log_total_corrected) = ctx.saved_tensors
         if grad_nll_base is None and grad_nll_corrected is None:
             return None, None, None, None, None
+        active_base = grad_nll_base is not None
+        active_corrected = grad_nll_corrected is not None
         rows, vocab = base_logits.shape
         if grad_nll_base is None:
             grad_nll_base = torch.zeros(rows, device=base_logits.device,
@@ -633,6 +641,8 @@ class _PartsCEFromLogits(torch.autograd.Function):
                 dbase,
                 ddelta,
                 vocab,
+                int(active_base),
+                int(active_corrected),
                 tiles,
                 _BLOCK_N,
                 suffix_start,

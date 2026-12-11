@@ -194,6 +194,92 @@ def test_parts_ce_unused_corrected_branch_does_not_poison_base_gradient():
     _assert_gradient_close(parts_base.grad, ref_base.grad, "base-only parts")
 
 
+def test_parts_ce_zero_weight_nan_row_matches_reference():
+    block_size, suffix_start = 16, 1
+    rows, vocab = 64, 4097
+    base, targets = _tensors(rows, vocab, seed=81)
+    delta = torch.randn(
+        (rows // block_size) * (block_size - suffix_start), vocab,
+        device="cuda", dtype=torch.bfloat16)
+    delta[0] = float("nan")
+    base_weights = torch.rand(rows, device="cuda") + 0.5
+    corrected_weights = torch.rand(rows, device="cuda") + 0.5
+    # Base row 1 is the first suffix row and maps to delta row 0.
+    corrected_weights[1] = 0.0
+
+    ref_base = base.detach().clone().requires_grad_(True)
+    ref_delta = delta.detach().clone().requires_grad_(True)
+    ref_corrected = _compose_correction(ref_base, ref_delta, suffix_start, block_size)
+    ref_base_nll, _ = ce_from_logits(ref_base, targets)
+    ref_corrected_nll, _ = ce_from_logits(ref_corrected, targets)
+    (
+        (ref_base_nll * base_weights).sum()
+        + (ref_corrected_nll * corrected_weights).sum()
+    ).backward()
+
+    parts_base = base.detach().clone().requires_grad_(True)
+    parts_delta = delta.detach().clone().requires_grad_(True)
+    base_nll, _, corrected_nll, _ = parts_ce_from_logits(
+        parts_base, parts_delta, targets,
+        suffix_start=suffix_start, block_size=block_size)
+    (
+        (base_nll * base_weights).sum()
+        + (corrected_nll * corrected_weights).sum()
+    ).backward()
+
+    # A zero per-row weight still propagates NaN through the branch that
+    # participates, exactly like two separate CE backward passes.
+    assert torch.equal(torch.isnan(parts_base.grad), torch.isnan(ref_base.grad))
+    assert torch.equal(torch.isnan(parts_delta.grad), torch.isnan(ref_delta.grad))
+    finite_base = torch.isfinite(ref_base.grad)
+    finite_delta = torch.isfinite(ref_delta.grad)
+    _assert_gradient_close(
+        parts_base.grad[finite_base], ref_base.grad[finite_base],
+        "zero-weight base")
+    _assert_gradient_close(
+        parts_delta.grad[finite_delta], ref_delta.grad[finite_delta],
+        "zero-weight delta")
+
+
+def test_parts_ce_hit_outputs_are_not_swapped():
+    block_size, suffix_start = 16, 1
+    rows, vocab = 64, 4097
+    generator = torch.Generator(device="cuda").manual_seed(91)
+    base = torch.randn(rows, vocab, device="cuda", dtype=torch.bfloat16,
+                       generator=generator)
+    delta = torch.randn(
+        (rows // block_size) * (block_size - suffix_start), vocab,
+        device="cuda", dtype=torch.bfloat16, generator=generator)
+    targets = torch.randint(0, vocab, (rows,), device="cuda", generator=generator)
+    target_b, target_c = int(targets[1]), int(targets[2])
+    wrong_b, wrong_c = (target_b + 1) % vocab, (target_c + 1) % vocab
+    # Row 1: backbone misses, the delta turns it into a corrected hit.
+    base[1] = -5.0
+    base[1, target_b] = -10.0
+    base[1, wrong_b] = 5.0
+    delta[0] = 0.0
+    delta[0, target_b] = 20.0
+    # Row 2: backbone hits, the delta turns it into a corrected miss.
+    base[2] = -5.0
+    base[2, target_c] = 10.0
+    base[2, wrong_c] = 5.0
+    delta[1] = 0.0
+    delta[1, target_c] = -20.0
+
+    corrected = _compose_correction(base, delta, suffix_start, block_size)
+    _, ref_base_hits = ce_from_logits(base, targets)
+    _, ref_corrected_hits = ce_from_logits(corrected, targets)
+    _, base_hits, _, corrected_hits = parts_ce_from_logits(
+        base, delta, targets, suffix_start=suffix_start, block_size=block_size)
+
+    assert ref_base_hits[1] == 0 and ref_corrected_hits[1] == 1
+    assert ref_base_hits[2] == 1 and ref_corrected_hits[2] == 0
+    assert base_hits[1] == 0 and corrected_hits[1] == 1
+    assert base_hits[2] == 1 and corrected_hits[2] == 0
+    assert torch.equal(base_hits, ref_base_hits)
+    assert torch.equal(corrected_hits, ref_corrected_hits)
+
+
 def test_parts_ce_allows_short_delta_table():
     block_size, suffix_start = 16, 1
     base, targets = _tensors(64, 4097, seed=62)
