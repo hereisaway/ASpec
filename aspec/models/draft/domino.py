@@ -117,28 +117,20 @@ class DominoDraftModel(DFlashDraftModel):
             nn.Linear(config.emb_dim, config.vocab_size, bias=False),
         )
 
-    def correct_logits(
+    def correction_delta(
         self,
         draft_hidden: torch.Tensor,
-        base_logits: torch.Tensor,
         input_ids: torch.Tensor,
         anchor_positions: torch.Tensor,
     ) -> torch.Tensor:
-        """Add the causal correction delta to the block suffix.
+        """GRU-conditioned correction delta for the block suffix.
 
-        ``draft_hidden`` and ``base_logits`` are ``[B, N * block_size, ...]``.
-        Position 0 (or ``suffix_start`` for a pure draft prefix) keeps the
-        backbone logits; every later position receives the GRU-conditioned
-        delta. ``shift_label`` selects the reference alignment: the shifted
-        layout consumes ``anchor ... anchor + block_size - 1`` tokens, while the
-        unshifted layout consumes the first ``block_size - 1`` of them.
+        Returns ``[B, N, suffix_len, vocab]`` without adding it to the backbone
+        logits, so a loss path can fuse the add into its CE epilogue.
         """
-        batch, draft_len = base_logits.shape[:2]
+        batch = draft_hidden.shape[0]
         block_size = self.config.block_size
-        if draft_len != anchor_positions.shape[1] * block_size:
-            raise ValueError("Domino logits do not match the anchor/block layout")
         hidden = draft_hidden.reshape(batch, -1, block_size, self.hidden_size)
-        logits = base_logits.reshape(batch, -1, block_size, base_logits.size(-1))
 
         offsets = torch.arange(block_size, device=input_ids.device).view(1, 1, -1)
         token_indices = (anchor_positions.unsqueeze(-1) + offsets).clamp(
@@ -168,7 +160,40 @@ class DominoDraftModel(DFlashDraftModel):
         if states.size(2) != suffix_hidden.size(2):
             raise ValueError("Domino correction state and hidden suffix lengths differ")
 
-        delta = self.embed_proj(torch.cat([suffix_hidden, states], dim=-1))
+        return self.embed_proj(torch.cat([suffix_hidden, states], dim=-1))
+
+    def correct_logits(
+        self,
+        draft_hidden: torch.Tensor,
+        base_logits: torch.Tensor,
+        input_ids: torch.Tensor,
+        anchor_positions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Add the causal correction delta to the block suffix.
+
+        ``draft_hidden`` and ``base_logits`` are ``[B, N * block_size, ...]``.
+        Position 0 (or ``suffix_start`` for a pure draft prefix) keeps the
+        backbone logits; every later position receives the GRU-conditioned
+        delta. ``shift_label`` selects the reference alignment: the shifted
+        layout consumes ``anchor ... anchor + block_size - 1`` tokens, while the
+        unshifted layout consumes the first ``block_size - 1`` of them.
+        """
+        batch, draft_len = base_logits.shape[:2]
+        block_size = self.config.block_size
+        if draft_len != anchor_positions.shape[1] * block_size:
+            raise ValueError("Domino logits do not match the anchor/block layout")
+        delta = self.correction_delta(draft_hidden, input_ids, anchor_positions)
+        return self.apply_correction(base_logits, delta)
+
+    def apply_correction(
+        self,
+        base_logits: torch.Tensor,
+        delta: torch.Tensor,
+    ) -> torch.Tensor:
+        """Add a precomputed suffix delta to the block backbone logits."""
+        batch, draft_len = base_logits.shape[:2]
+        block_size = self.config.block_size
+        logits = base_logits.reshape(batch, -1, block_size, base_logits.size(-1))
         corrected = torch.cat(
             [
                 logits[:, :, : self.suffix_start, :],

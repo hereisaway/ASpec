@@ -22,7 +22,12 @@ pytest.importorskip("triton")
 import aspec.models.domino as domino_module  # noqa: E402
 from aspec.models.domino import DominoModel  # noqa: E402
 from aspec.models.draft.domino import DominoConfig, DominoDraftModel  # noqa: E402
-from aspec.models.ops.fused_ce import ce_from_logits, use_fused_ce  # noqa: E402
+from aspec.models.ops.fused_ce import (  # noqa: E402
+    ce_from_logits,
+    parts_ce_from_logits,
+    use_fused_ce,
+    use_parts_ce,
+)
 
 
 def _tensors(rows, vocab, seed=0, scale=1.0):
@@ -86,6 +91,86 @@ def test_gradient_matches_torch():
 
     torch.testing.assert_close(fused_nll, ref_nll, rtol=1e-4, atol=1e-5)
     _assert_gradient_close(logits_fused.grad, logits_ref.grad, "logits")
+
+
+def _compose_correction(base, delta, suffix_start, block_size):
+    rows, vocab = base.shape
+    suffix_len = block_size - suffix_start
+    blocks = base.reshape(-1, block_size, vocab)
+    suffix = delta.reshape(-1, suffix_len, vocab)
+    corrected = blocks.clone()
+    corrected[:, suffix_start:, :] = blocks[:, suffix_start:, :] + suffix
+    return corrected.reshape(rows, vocab)
+
+
+def test_parts_ce_matches_materialized_reference():
+    block_size, suffix_start = 16, 1
+    rows, vocab = 128, 4097
+    generator = torch.Generator(device="cuda").manual_seed(51)
+    base = torch.randn(rows, vocab, device="cuda", dtype=torch.bfloat16,
+                       generator=generator)
+    suffix_len = block_size - suffix_start
+    delta = torch.randn((rows // block_size) * suffix_len, vocab, device="cuda",
+                        dtype=torch.bfloat16, generator=generator)
+    targets = torch.randint(0, vocab, (rows,), device="cuda", generator=generator)
+    base_weights = torch.rand(rows, device="cuda") + 0.5
+    corrected_weights = torch.rand(rows, device="cuda") + 0.5
+
+    ref_base = base.detach().clone().requires_grad_(True)
+    ref_delta = delta.detach().clone().requires_grad_(True)
+    ref_corrected = _compose_correction(ref_base, ref_delta, suffix_start, block_size)
+    ref_base_nll, ref_base_hits = ce_from_logits(ref_base, targets)
+    ref_corrected_nll, ref_corrected_hits = ce_from_logits(ref_corrected, targets)
+    (
+        (ref_base_nll * base_weights).sum()
+        + (ref_corrected_nll * corrected_weights).sum()
+    ).backward()
+
+    parts_base = base.detach().clone().requires_grad_(True)
+    parts_delta = delta.detach().clone().requires_grad_(True)
+    assert use_parts_ce(
+        parts_base, parts_delta, targets,
+        suffix_start=suffix_start, block_size=block_size)
+    base_nll, base_hits, corrected_nll, corrected_hits = parts_ce_from_logits(
+        parts_base, parts_delta, targets,
+        suffix_start=suffix_start, block_size=block_size)
+    (
+        (base_nll * base_weights).sum()
+        + (corrected_nll * corrected_weights).sum()
+    ).backward()
+
+    torch.testing.assert_close(base_nll, ref_base_nll, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(
+        corrected_nll, ref_corrected_nll, rtol=1e-4, atol=1e-5)
+    assert torch.equal(base_hits, ref_base_hits)
+    assert torch.equal(corrected_hits, ref_corrected_hits)
+    _assert_gradient_close(parts_base.grad, ref_base.grad, "parts base")
+    _assert_gradient_close(parts_delta.grad, ref_delta.grad, "parts delta")
+
+    prefix = (torch.arange(rows, device="cuda") % block_size) < suffix_start
+    assert torch.equal(corrected_nll[prefix], base_nll[prefix])
+
+
+def test_parts_ce_rejects_bad_delta_shape():
+    base, targets = _tensors(128, 4097, seed=61)
+    delta = torch.randn(127, 4097, device="cuda", dtype=torch.bfloat16)
+    assert not use_parts_ce(base, delta, targets, suffix_start=1, block_size=16)
+    with pytest.raises(ValueError):
+        parts_ce_from_logits(
+            base, delta, targets, suffix_start=1, block_size=16)
+
+
+def test_parts_ce_allows_short_delta_table():
+    block_size, suffix_start = 16, 1
+    base, targets = _tensors(64, 4097, seed=62)
+    delta = torch.randn(
+        (64 // block_size) * (block_size - suffix_start), 4097,
+        device="cuda", dtype=torch.bfloat16)
+    assert use_parts_ce(
+        base, delta, targets, suffix_start=suffix_start, block_size=block_size)
+    base_nll, _, corrected_nll, _ = parts_ce_from_logits(
+        base, delta, targets, suffix_start=suffix_start, block_size=block_size)
+    assert base_nll.shape == corrected_nll.shape == (64,)
 
 
 def test_large_logits_are_finite():
@@ -208,7 +293,6 @@ def _make_domino_inputs():
 
 def _run_dispatch_comparison(model, inputs, monkeypatch):
     real_use = domino_module.use_fused_ce
-    real_ce = domino_module.ce_from_logits
 
     monkeypatch.setattr(domino_module, "use_fused_ce", lambda *_: False)
     loss_ref, *_ = model(**inputs)
@@ -220,16 +304,22 @@ def _run_dispatch_comparison(model, inputs, monkeypatch):
     }
     model.zero_grad(set_to_none=True)
 
+    real_parts = domino_module.parts_ce_from_logits
     calls = []
 
-    def counted_ce(logits, targets):
+    def counted_parts(base_logits, delta, targets, **kwargs):
         calls.append(1)
-        return real_ce(logits, targets)
+        return real_parts(base_logits, delta, targets, **kwargs)
 
-    # Restore the real predicate; the count proves both corrected and
-    # backbone branches actually took the fused path.
+    def reject_materialized(*args, **kwargs):
+        raise AssertionError("parts CE must not materialize corrected logits")
+
+    # Restore the real predicate; the count proves the two branches shared one
+    # parts launch and that no corrected logits tensor was built.
     monkeypatch.setattr(domino_module, "use_fused_ce", real_use)
-    monkeypatch.setattr(domino_module, "ce_from_logits", counted_ce)
+    monkeypatch.setattr(domino_module, "parts_ce_from_logits", counted_parts)
+    monkeypatch.setattr(model.draft_model, "apply_correction", reject_materialized)
+    monkeypatch.setattr(model.draft_model, "correct_logits", reject_materialized)
 
     real_argmax = torch.argmax
     argmax_calls = []
@@ -243,7 +333,7 @@ def _run_dispatch_comparison(model, inputs, monkeypatch):
     loss_fused.backward()
     monkeypatch.setattr(torch, "argmax", real_argmax)
 
-    assert len(calls) == 2
+    assert len(calls) == 1
     assert not argmax_calls
     assert model._last_corrected_hits is not None
     torch.testing.assert_close(loss_fused, loss_ref, rtol=2e-2, atol=2e-3)

@@ -266,36 +266,44 @@ unchanged by this reporting mode.
 
 ### Loss epilogue
 
-On CUDA BF16 logits, `DominoModel._ce_per_token` dispatches both branches to the
-tiled `aspec.models.ops.fused_ce.ce_from_logits` epilogue. It saves BF16 logits
-and row statistics instead of FP32 `log_softmax`, and writes the BF16 gradient in
-backward. CPU, non-BF16, non-contiguous, unavailable Triton, whole-model compile
-and oversized backward buffers keep the PyTorch `F.cross_entropy` reference. The
-objective, checkpoint topology and exact-recovery state are unchanged.
+On CUDA BF16 logits, Domino dispatches both branches to the tiled
+`aspec.models.ops.fused_ce` epilogue. When the correction layout is supported,
+`parts_ce_from_logits` adds `base_logits + delta` inside the kernel and returns
+both branches' NLL and argmax hits, so the corrected `[rows, vocab]` tensor is
+never materialized. The correction still uses the same GRU/`embed_proj` path
+(`DominoDraftModel.correction_delta`); only the elementwise add and the CE
+epilogue are fused. CPU, non-BF16, non-contiguous, unavailable Triton,
+whole-model compile, oversized backward buffers, or an unsupported correction
+layout keep the PyTorch `F.cross_entropy` reference or the materialized
+corrected-logits path. The objective, checkpoint topology and exact-recovery
+state are unchanged.
 
-The same fused call also returns per-token argmax hits. Domino reuses them for
+The fused kernels also return per-token argmax hits. Domino reuses them for
 accuracy and, when enabled, the backbone per-position accuracy metrics instead
 of running another full-vocabulary `argmax`; the PyTorch fallback keeps the
 original `argmax` path.
 
-Loss-only benchmark on one H100 PCIe (rows 2048, vocab 151936, `lambda_base=0.3`,
-five warmup and twenty measured iterations) via
+Loss-only benchmark on one H100 PCIe (rows 2048, vocab 151936, block size 16,
+suffix start 1, `lambda_base=0.3`) via
 `python tools/performance/bench_domino_loss.py --out domino_loss_bench.json`.
 The run used Python 3.11.18, CUDA 13.0, torch 2.13.0+cu130 and Triton 3.7.1; the
 script records the full hardware/software/config identity and statistics in the
-JSON report.
+JSON report. The correction-aware cells compose `base + delta` the way the model
+does:
 
 | Cell | Median | Peak extra |
 | --- | ---: | ---: |
-| PyTorch BF16 fallback (`F.cross_entropy`) | 6.77 ms | 2.49 GB |
-| PyTorch FP32 numerical oracle | 16.43 ms | 4.98 GB |
-| Tiled `ce_from_logits` | 3.50 ms | 1.25 GB |
+| PyTorch BF16 fallback (`F.cross_entropy`) | 15.74 ms | 2.32 GB |
+| PyTorch FP32 numerical oracle | 51.90 ms | 4.64 GB |
+| Materialized corrected + two tiled CE | 23.53 ms | 2.32 GB |
+| `parts_ce_from_logits` | 5.88 ms | 1.12 GB |
 
-The fused path is 1.93x the BF16 fallback and matches the FP32 oracle's loss and
-gradient norm exactly in that run; the BF16 fallback itself differs from the FP32
-oracle by about `8e-5` relative loss. This isolates the two CE epilogues; it
-excludes the Draft backbone, Target inference, transport, optimizer, convergence,
-acceptance and serving throughput.
+The parts epilogue is about 4.0x the materialized tiled path and uses about
+1.2 GB less peak extra in that run; loss matched the FP32 oracle exactly and the
+full parameter-gradient relative L2 delta was `3.5e-5`. Timing varies between
+runs, but the memory reduction and the gap to the materialized path were stable.
+This isolates the loss epilogue; it excludes the Draft backbone, Target
+inference, transport, optimizer, convergence, acceptance and serving throughput.
 
 ## Minimal numerical use
 

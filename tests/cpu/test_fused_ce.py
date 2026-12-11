@@ -6,7 +6,12 @@
 import pytest
 import torch
 
-from aspec.models.ops.fused_ce import ce_from_logits, use_fused_ce
+from aspec.models.ops.fused_ce import (
+    ce_from_logits,
+    parts_ce_from_logits,
+    use_fused_ce,
+    use_parts_ce,
+)
 
 
 def _logits(rows=64, vocab=4097):
@@ -25,6 +30,27 @@ def test_contract_rejects_wrong_dtype_and_rows():
     targets = torch.zeros(64, dtype=torch.int64)
     assert not use_fused_ce(torch.randn(64, 4097), targets)
     assert not use_fused_ce(_logits(rows=63), torch.zeros(63, dtype=torch.int64))
+
+
+def test_parts_cpu_logits_fall_back():
+    base = _logits()
+    delta = _logits(rows=60)
+    targets = torch.zeros(64, dtype=torch.int64)
+    assert not use_parts_ce(base, delta, targets, suffix_start=1, block_size=16)
+    with pytest.raises((RuntimeError, ValueError)):
+        parts_ce_from_logits(
+            base, delta, targets, suffix_start=1, block_size=16)
+
+
+def test_parts_contract_rejects_bad_delta_shape():
+    base = _logits()
+    targets = torch.zeros(64, dtype=torch.int64)
+    wrong_rows = _logits(rows=64)
+    wrong_vocab = _logits(rows=60, vocab=8193)
+    assert not use_parts_ce(
+        base, wrong_rows, targets, suffix_start=1, block_size=16)
+    assert not use_parts_ce(
+        base, wrong_vocab, targets, suffix_start=1, block_size=16)
 
 
 def test_contract_rejects_wrong_targets_and_layout():

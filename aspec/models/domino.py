@@ -14,7 +14,12 @@ import math
 import torch
 
 from aspec.models.dflash import DFlashModel
-from aspec.models.ops.fused_ce import ce_from_logits, use_fused_ce
+from aspec.models.ops.fused_ce import (
+    ce_from_logits,
+    parts_ce_from_logits,
+    use_fused_ce,
+    use_parts_ce,
+)
 
 
 class DominoModel(DFlashModel):
@@ -126,40 +131,83 @@ class DominoModel(DFlashModel):
         objective_weight_mask=None,
     ):
         base_logits = logits
-        corrected_logits = self.draft_model.correct_logits(
-            draft_hidden, base_logits, input_ids, anchor_positions
-        )
         # The retained CE path supplies the reduction-ready per-token values for
         # both the corrected and backbone-only predictions.
         self._last_ce_hits = None
-        _, corrected_per_token, _ = super()._training_loss(
-            logits=corrected_logits,
-            draft_hidden=draft_hidden,
-            target_ids=target_ids,
-            last_hidden_states=last_hidden_states,
-            lm_head_weight=lm_head_weight,
-            safe_label_indices=safe_label_indices,
-            packed_context_positions=packed_context_positions,
-            sequence_length=sequence_length,
-            input_ids=input_ids,
-            anchor_positions=anchor_positions,
-        )
-        corrected_hits = self._last_ce_hits
-        self._last_ce_hits = None
-        _, base_per_token, _ = super()._training_loss(
-            logits=base_logits,
-            draft_hidden=draft_hidden,
-            target_ids=target_ids,
-            last_hidden_states=last_hidden_states,
-            lm_head_weight=lm_head_weight,
-            safe_label_indices=safe_label_indices,
-            packed_context_positions=packed_context_positions,
-            sequence_length=sequence_length,
-            input_ids=input_ids,
-            anchor_positions=anchor_positions,
-        )
-        base_hits = self._last_ce_hits
-        self._last_ce_hits = None
+        vocab_size = base_logits.size(-1)
+        flat_base = base_logits.reshape(-1, vocab_size)
+        flat_targets = target_ids.reshape(-1)
+        block_size = self.block_size
+        suffix_start = self.draft_model.suffix_start
+        report_logits = None
+        delta = None
+        if (
+            not self.uses_target_distribution
+            and self.ce_loss_alpha == 1
+            and use_fused_ce(flat_base, flat_targets)
+        ):
+            delta = self.draft_model.correction_delta(
+                draft_hidden, input_ids, anchor_positions
+            ).to(base_logits.dtype)
+            flat_delta = delta.reshape(-1, vocab_size)
+            if use_parts_ce(
+                flat_base,
+                flat_delta,
+                flat_targets,
+                suffix_start=suffix_start,
+                block_size=block_size,
+            ):
+                # The kernel forms base + delta in registers, so the corrected
+                # logits tensor is never materialized. Accuracy uses the fused
+                # hits, which lets the reporting logits stay on the backbone.
+                base_per_token, base_hits, corrected_per_token, corrected_hits = (
+                    parts_ce_from_logits(
+                        flat_base,
+                        flat_delta,
+                        flat_targets,
+                        suffix_start=suffix_start,
+                        block_size=block_size,
+                    )
+                )
+                report_logits = base_logits
+        if report_logits is None:
+            if delta is not None:
+                corrected_logits = self.draft_model.apply_correction(
+                    base_logits, delta
+                )
+            else:
+                corrected_logits = self.draft_model.correct_logits(
+                    draft_hidden, base_logits, input_ids, anchor_positions
+                )
+            _, corrected_per_token, _ = super()._training_loss(
+                logits=corrected_logits,
+                draft_hidden=draft_hidden,
+                target_ids=target_ids,
+                last_hidden_states=last_hidden_states,
+                lm_head_weight=lm_head_weight,
+                safe_label_indices=safe_label_indices,
+                packed_context_positions=packed_context_positions,
+                sequence_length=sequence_length,
+                input_ids=input_ids,
+                anchor_positions=anchor_positions,
+            )
+            corrected_hits = self._last_ce_hits
+            self._last_ce_hits = None
+            _, base_per_token, _ = super()._training_loss(
+                logits=base_logits,
+                draft_hidden=draft_hidden,
+                target_ids=target_ids,
+                last_hidden_states=last_hidden_states,
+                lm_head_weight=lm_head_weight,
+                safe_label_indices=safe_label_indices,
+                packed_context_positions=packed_context_positions,
+                sequence_length=sequence_length,
+                input_ids=input_ids,
+                anchor_positions=anchor_positions,
+            )
+            base_hits = self._last_ce_hits
+            self._last_ce_hits = None
+            report_logits = corrected_logits
         self._last_corrected_hits = corrected_hits
         self._last_backbone_hits = base_hits
         lambda_base = self.lambda_base
@@ -185,9 +233,10 @@ class DominoModel(DFlashModel):
             # Never retain the last evaluation logits across training.
             self._last_backbone_report = None
             self._last_backbone_hits = None
-        # Report the corrected objective's per-position value; accuracy uses the
-        # corrected logits as well.
-        return loss_per_token, corrected_per_token, corrected_logits
+        # Report the corrected objective's per-position value. Accuracy uses the
+        # branch hits, so the parts path can report the backbone logits without
+        # materializing the corrected tensor.
+        return loss_per_token, corrected_per_token, report_logits
 
     def _extra_position_metrics(
         self,

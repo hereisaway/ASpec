@@ -198,8 +198,187 @@ if not _triton_unavailable():
             mask=mask,
         )
 
+    @triton.jit(do_not_specialize=["V"])
+    def _parts_ce_partials(
+        Z,
+        D,
+        Targets,
+        PartialsBase,
+        PartialsCorrected,
+        V,
+        TILES: tl.constexpr,
+        STATS: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        SUFFIX_START: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        SUFFIX_LEN: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        tile = tl.program_id(1).to(tl.int64)
+        cols = tile * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+        mask = cols < V
+        target = tl.load(Targets + row).to(tl.int64)
+        pos = row % BLOCK_SIZE
+        suffix = pos >= SUFFIX_START
+        delta_row = tl.maximum(
+            (row // BLOCK_SIZE) * SUFFIX_LEN + (pos - SUFFIX_START), 0
+        )
+        z = tl.load(Z + row * V + cols, mask=mask, other=-float("inf")).to(tl.float32)
+        d = tl.load(D + delta_row * V + cols, mask=mask & suffix, other=0.0).to(tl.float32)
+        # Match the reference add's BF16 rounding before the CE epilogue.
+        zc = (z + d).to(tl.bfloat16).to(tl.float32)
+        base = (row * TILES + tile) * STATS
+
+        tmax = tl.max(z, 0)
+        tsum = tl.sum(tl.exp(z - tmax), 0)
+        tsum = tl.where(tmax == -float("inf"), 0.0, tsum)
+        local = tl.arange(0, BLOCK_N)
+        arg_col = tile * BLOCK_N + tl.min(
+            tl.where(z == tmax, local, BLOCK_N).to(tl.int32), 0
+        ).to(tl.int64)
+        nan_col = tl.min(tl.where(z != z, cols, V), 0)
+        target_val = tl.max(tl.where(cols == target, z, -float("inf")), 0)
+        tl.store(PartialsBase + base, tmax)
+        tl.store(PartialsBase + base + 1, tsum)
+        tl.store(PartialsBase + base + 2, arg_col.to(tl.float32))
+        tl.store(PartialsBase + base + 3, target_val)
+        tl.store(PartialsBase + base + 4, nan_col.to(tl.float32))
+
+        tmax = tl.max(zc, 0)
+        tsum = tl.sum(tl.exp(zc - tmax), 0)
+        tsum = tl.where(tmax == -float("inf"), 0.0, tsum)
+        arg_col = tile * BLOCK_N + tl.min(
+            tl.where(zc == tmax, local, BLOCK_N).to(tl.int32), 0
+        ).to(tl.int64)
+        nan_col = tl.min(tl.where(zc != zc, cols, V), 0)
+        target_val = tl.max(tl.where(cols == target, zc, -float("inf")), 0)
+        tl.store(PartialsCorrected + base, tmax)
+        tl.store(PartialsCorrected + base + 1, tsum)
+        tl.store(PartialsCorrected + base + 2, arg_col.to(tl.float32))
+        tl.store(PartialsCorrected + base + 3, target_val)
+        tl.store(PartialsCorrected + base + 4, nan_col.to(tl.float32))
+
+    @triton.jit
+    def _two_branch_merge_stats(
+        PartialsBase,
+        PartialsCorrected,
+        RowMaxBase,
+        LogTotalBase,
+        NllBase,
+        HitsBase,
+        RowMaxCorrected,
+        LogTotalCorrected,
+        NllCorrected,
+        HitsCorrected,
+        Targets,
+        TILES: tl.constexpr,
+        STATS: tl.constexpr,
+        BLOCK_TILES: tl.constexpr,
+        V: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        target = tl.load(Targets + row).to(tl.int64)
+        tl.device_assert(
+            (target >= 0) & (target < V),
+            "fused CE target index out of vocabulary",
+        )
+        tile = tl.arange(0, BLOCK_TILES)
+        valid = tile < TILES
+        base = (row * TILES + tile) * STATS
+
+        tmax = tl.load(PartialsBase + base, mask=valid, other=-float("inf"))
+        tsum = tl.load(PartialsBase + base + 1, mask=valid, other=0.0)
+        arg_col = tl.load(PartialsBase + base + 2, mask=valid, other=float(V))
+        target_val = tl.load(PartialsBase + base + 3, mask=valid, other=-float("inf"))
+        nan_col = tl.load(PartialsBase + base + 4, mask=valid, other=float(V))
+        row_max = tl.max(tmax, 0)
+        total = tl.sum(
+            tl.where(tmax == -float("inf"), 0.0, tsum * tl.exp(tmax - row_max)), 0
+        )
+        log_total = tl.log(total)
+        best_val = tl.max(tmax, 0)
+        best_col = tl.min(tl.where(tmax == best_val, arg_col, float(V)), 0)
+        first_nan = tl.min(nan_col, 0)
+        best_col = tl.where(first_nan < V, first_nan, best_col)
+        log_total = tl.where(first_nan < V, float("nan"), log_total)
+        target_logit = tl.max(target_val, 0)
+        nll = (row_max - target_logit) + log_total
+        hit = (best_col.to(tl.int64) == target).to(tl.float32)
+        tl.store(RowMaxBase + row, row_max)
+        tl.store(LogTotalBase + row, log_total)
+        tl.store(NllBase + row, nll)
+        tl.store(HitsBase + row, hit)
+
+        tmax = tl.load(PartialsCorrected + base, mask=valid, other=-float("inf"))
+        tsum = tl.load(PartialsCorrected + base + 1, mask=valid, other=0.0)
+        arg_col = tl.load(PartialsCorrected + base + 2, mask=valid, other=float(V))
+        target_val = tl.load(PartialsCorrected + base + 3, mask=valid, other=-float("inf"))
+        nan_col = tl.load(PartialsCorrected + base + 4, mask=valid, other=float(V))
+        row_max = tl.max(tmax, 0)
+        total = tl.sum(
+            tl.where(tmax == -float("inf"), 0.0, tsum * tl.exp(tmax - row_max)), 0
+        )
+        log_total = tl.log(total)
+        best_val = tl.max(tmax, 0)
+        best_col = tl.min(tl.where(tmax == best_val, arg_col, float(V)), 0)
+        first_nan = tl.min(nan_col, 0)
+        best_col = tl.where(first_nan < V, first_nan, best_col)
+        log_total = tl.where(first_nan < V, float("nan"), log_total)
+        target_logit = tl.max(target_val, 0)
+        nll = (row_max - target_logit) + log_total
+        hit = (best_col.to(tl.int64) == target).to(tl.float32)
+        tl.store(RowMaxCorrected + row, row_max)
+        tl.store(LogTotalCorrected + row, log_total)
+        tl.store(NllCorrected + row, nll)
+        tl.store(HitsCorrected + row, hit)
+
+    @triton.jit(do_not_specialize=["V"])
+    def _parts_dlogits(
+        Z,
+        D,
+        RowMaxBase,
+        LogTotalBase,
+        RowMaxCorrected,
+        LogTotalCorrected,
+        Targets,
+        ScaleBase,
+        ScaleCorrected,
+        DZ,
+        DD,
+        V,
+        TILES: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        SUFFIX_START: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        SUFFIX_LEN: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        tile = tl.program_id(1).to(tl.int64)
+        cols = tile * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+        mask = cols < V
+        target = tl.load(Targets + row).to(tl.int64)
+        pos = row % BLOCK_SIZE
+        suffix = pos >= SUFFIX_START
+        delta_row = tl.maximum(
+            (row // BLOCK_SIZE) * SUFFIX_LEN + (pos - SUFFIX_START), 0
+        )
+        z = tl.load(Z + row * V + cols, mask=mask, other=-float("inf")).to(tl.float32)
+        d = tl.load(D + delta_row * V + cols, mask=mask & suffix, other=0.0).to(tl.float32)
+        zc = (z + d).to(tl.bfloat16).to(tl.float32)
+
+        probs = tl.exp((z - tl.load(RowMaxBase + row)) - tl.load(LogTotalBase + row))
+        probs = tl.where(cols == target, probs - 1.0, probs)
+        dbase = probs * tl.load(ScaleBase + row)
+        probs = tl.exp((zc - tl.load(RowMaxCorrected + row))
+                       - tl.load(LogTotalCorrected + row))
+        probs = tl.where(cols == target, probs - 1.0, probs)
+        dcorr = probs * tl.load(ScaleCorrected + row)
+        tl.store(DZ + row * V + cols, (dbase + dcorr).to(tl.bfloat16), mask=mask)
+        tl.store(DD + delta_row * V + cols, dcorr.to(tl.bfloat16), mask=mask & suffix)
+
 else:  # pragma: no cover - CPU import path
     _ce_partials = _merge_stats = _dlogits = None
+    _parts_ce_partials = _two_branch_merge_stats = _parts_dlogits = None
 
 
 class _CEFromLogits(torch.autograd.Function):
@@ -292,3 +471,193 @@ def ce_from_logits(logits: torch.Tensor, targets: torch.Tensor):
     if not targets.is_contiguous():
         targets = targets.contiguous()
     return _CEFromLogits.apply(logits, targets)
+
+
+def use_parts_ce(
+    base_logits: torch.Tensor,
+    delta: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    suffix_start: int,
+    block_size: int,
+) -> bool:
+    """Whether ``base_logits + delta`` can feed CE without materializing it.
+
+    ``base_logits`` is ``[rows, vocab]`` with ``rows`` a multiple of
+    ``block_size``; ``delta`` holds only the corrected suffix rows in block
+    order, ``[(rows // block_size) * suffix_len, vocab]``.
+    """
+    if not use_fused_ce(base_logits, targets):
+        return False
+    suffix_len = block_size - suffix_start
+    if suffix_len <= 0 or base_logits.shape[0] % block_size != 0:
+        return False
+    expected_delta_rows = (base_logits.shape[0] // block_size) * suffix_len
+    return (
+        delta.is_cuda
+        and delta.device == base_logits.device
+        and delta.dtype is base_logits.dtype
+        and delta.ndim == 2
+        and delta.shape == (expected_delta_rows, base_logits.shape[1])
+        and delta.is_contiguous()
+        and (base_logits.shape[0] + delta.shape[0]) * base_logits.shape[1] * 2
+        <= _DLOGITS_BUDGET_BYTES
+    )
+
+
+class _PartsCEFromLogits(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        base_logits: torch.Tensor,
+        delta: torch.Tensor,
+        targets: torch.Tensor,
+        suffix_start: int,
+        block_size: int,
+    ):
+        suffix_len = block_size - suffix_start
+        rows, vocab = base_logits.shape
+        tiles = triton.cdiv(vocab, _BLOCK_N)
+        block_tiles = triton.next_power_of_2(tiles)
+        merge_warps = _NUM_WARPS_MERGE if block_tiles >= 32 else 1
+        partials_base = torch.empty((rows, tiles, _STATS), device=base_logits.device,
+                                    dtype=torch.float32)
+        partials_corrected = torch.empty_like(partials_base)
+        row_max_base = torch.empty((rows,), device=base_logits.device, dtype=torch.float32)
+        log_total_base = torch.empty((rows,), device=base_logits.device, dtype=torch.float32)
+        nll_base = torch.empty((rows,), device=base_logits.device, dtype=torch.float32)
+        hits_base = torch.empty((rows,), device=base_logits.device, dtype=torch.float32)
+        row_max_corrected = torch.empty_like(row_max_base)
+        log_total_corrected = torch.empty_like(log_total_base)
+        nll_corrected = torch.empty_like(nll_base)
+        hits_corrected = torch.empty_like(hits_base)
+
+        with torch.cuda.device(base_logits.device):
+            _parts_ce_partials[(rows, tiles)](
+                base_logits,
+                delta,
+                targets,
+                partials_base,
+                partials_corrected,
+                vocab,
+                tiles,
+                _STATS,
+                _BLOCK_N,
+                suffix_start,
+                block_size,
+                suffix_len,
+                num_warps=_NUM_WARPS_N,
+                enable_fp_fusion=False,
+            )
+            _two_branch_merge_stats[(rows,)](
+                partials_base,
+                partials_corrected,
+                row_max_base,
+                log_total_base,
+                nll_base,
+                hits_base,
+                row_max_corrected,
+                log_total_corrected,
+                nll_corrected,
+                hits_corrected,
+                targets,
+                tiles,
+                _STATS,
+                block_tiles,
+                vocab,
+                num_warps=merge_warps,
+                debug=True,
+                enable_fp_fusion=False,
+            )
+
+        ctx.save_for_backward(
+            base_logits,
+            delta,
+            targets,
+            row_max_base,
+            log_total_base,
+            row_max_corrected,
+            log_total_corrected,
+        )
+        ctx.suffix_start = suffix_start
+        ctx.block_size = block_size
+        ctx.mark_non_differentiable(hits_base, hits_corrected)
+        return nll_base, hits_base, nll_corrected, hits_corrected
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_nll_base, grad_hits_base, grad_nll_corrected,
+                 grad_hits_corrected):
+        del grad_hits_base, grad_hits_corrected
+        (base_logits, delta, targets, row_max_base, log_total_base,
+         row_max_corrected, log_total_corrected) = ctx.saved_tensors
+        if grad_nll_base is None and grad_nll_corrected is None:
+            return None, None, None, None, None
+        rows, vocab = base_logits.shape
+        if grad_nll_base is None:
+            grad_nll_base = torch.zeros(rows, device=base_logits.device,
+                                        dtype=torch.float32)
+        if grad_nll_corrected is None:
+            grad_nll_corrected = torch.zeros(rows, device=base_logits.device,
+                                             dtype=torch.float32)
+        suffix_start = ctx.suffix_start
+        block_size = ctx.block_size
+        suffix_len = block_size - suffix_start
+        tiles = triton.cdiv(vocab, _BLOCK_N)
+        dbase = torch.empty_like(base_logits)
+        ddelta = torch.empty_like(delta)
+        with torch.cuda.device(base_logits.device):
+            _parts_dlogits[(rows, tiles)](
+                base_logits,
+                delta,
+                row_max_base,
+                log_total_base,
+                row_max_corrected,
+                log_total_corrected,
+                targets,
+                grad_nll_base.contiguous(),
+                grad_nll_corrected.contiguous(),
+                dbase,
+                ddelta,
+                vocab,
+                tiles,
+                _BLOCK_N,
+                suffix_start,
+                block_size,
+                suffix_len,
+                num_warps=_NUM_WARPS_N,
+                enable_fp_fusion=False,
+            )
+        return dbase, ddelta, None, None, None
+
+
+def parts_ce_from_logits(
+    base_logits: torch.Tensor,
+    delta: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    suffix_start: int,
+    block_size: int,
+):
+    """Per-row tiled CE for the backbone and ``base_logits + delta``.
+
+    The corrected suffix is formed inside the kernel, so the full corrected
+    logits tensor is never materialized. Returns
+    ``(base_nll, base_hits, corrected_nll, corrected_hits)``. The NLL tensors
+    are FP32 and differentiable; the hit tensors are FP32 ``{0, 1}`` and
+    detached. The caller owns any mean/sum normalization and must use
+    :func:`use_parts_ce` before calling this.
+    """
+    if _triton_unavailable():
+        raise RuntimeError(
+            "fused CE from logits requires Triton; use the PyTorch reference"
+        ) from _TRITON_IMPORT_ERROR
+    if not use_parts_ce(
+        base_logits, delta, targets,
+        suffix_start=suffix_start, block_size=block_size,
+    ):
+        raise ValueError("logits/delta do not satisfy the parts fused CE contract")
+    if not targets.is_contiguous():
+        targets = targets.contiguous()
+    return _PartsCEFromLogits.apply(
+        base_logits, delta, targets, suffix_start, block_size)
