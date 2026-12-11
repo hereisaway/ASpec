@@ -1,6 +1,6 @@
-# Absorbed MLA fused kernel (follow-up to #46)
+# Absorbed MLA fused kernel
 
-This note is the fused-kernel follow-up to
+This note is the fused-kernel follow-up to the dense reference in
 [absorbed-mla.md](absorbed-mla.md) and [ASpec #19](https://github.com/inclusionAI/ASpec/issues/19).
 The dense reference in `aspec.models.ops.absorbed_mla` keeps `[B, H, S, T]` logits
 materialized; the fused core keeps the same absorbed identity but never
@@ -23,7 +23,8 @@ oracle in `tests/cpu/test_absorbed_mla.py`. The wrapper rejects a non-`None`
 
 - Forward: one program per `[BLOCK_M, H]` query tile walks all keys, computes
   `q_lat @ c_kv^T + q_rope @ k_rope^T`, and maintains `m`/`l`/`out_lat` in FP32.
-  Saved state is `out_lat` and `lse` only.
+  Backward saves the core inputs (`q_lat`, `q_rope`, `compressed_kv`, `k_rope`)
+  plus `out_lat` and `lse`; logits are recomputed from `lse`.
 - Backward: two kernels, both recomputing logits from `lse`.
   - query-side: `dq_lat`/`dq_rope` per query tile, no atomics;
   - key/value-side: `dc_kv`/`dk_rope` per key tile and head group. `c_kv` is
@@ -36,7 +37,10 @@ oracle in `tests/cpu/test_absorbed_mla.py`. The wrapper rejects a non-`None`
   the draft block length to avoid wasted work on short blocks.
 
 Tiles were selected on the measurement host: forward `32x64`, query-side
-`16x64`, key/value-side `64x32`, 4 warps; head group 8.
+`16x64`, key/value-side `64x32`, 4 warps; head group 8. The launch now picks the
+largest candidate tile whose estimated shared-memory footprint fits the device's
+opt-in limit, so the `K=512` case falls back to smaller tiles on GPUs below
+roughly 192 KiB and raises a clear error if no candidate fits.
 
 ## Measurement
 
@@ -90,6 +94,6 @@ select this PyTorch build's bundled cuDNN on the measurement host.
 The first gap versus the dense reference is boolean `attn_mask` support,
 including fully masked rows; the fused wrapper currently fails closed on it.
 Beyond that: FlexAttention/cuDNN masks, packed THD and Direct-CP layouts,
-`o_proj` fusion, shape-based tile dispatch/autotuning, end-to-end memory/time
-with Target capture, exact resume and export. None of these are established by
-this note.
+`o_proj` fusion, finer shape-based autotuning, end-to-end memory/time with
+Target capture, exact resume and export. None of these are established by this
+note.

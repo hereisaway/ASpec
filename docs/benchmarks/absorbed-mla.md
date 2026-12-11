@@ -3,7 +3,8 @@
 This note is the feasibility milestone for [ASpec #19](https://github.com/inclusionAI/ASpec/issues/19).
 It checks the absorbed-MLA identity on the DSpark draft geometry and measures whether
 the naive absorbed form benefits draft training. It does **not** add a selectable
-training path, a fused kernel or an export claim.
+training path or an export claim; the fused-kernel experiment is described in
+[absorbed-mla-fused.md](absorbed-mla-fused.md).
 
 ## Derivation
 
@@ -96,6 +97,7 @@ identity and gradient checks remain useful for validating such a kernel.
 
 ## Remaining work
 
-Fused forward/backward kernels, FlexAttention/cuDNN mask support, packing and
-Direct-CP layouts, `o_proj` fusion, end-to-end memory/time including target feature
-capture, exact resume and export. None of these are established by this note.
+Productionizing the fused forward/backward kernel, FlexAttention/cuDNN mask
+support, packing and Direct-CP layouts, `o_proj` fusion, end-to-end memory/time
+including target feature capture, exact resume and export. None of these are
+established by this note.
