@@ -269,17 +269,20 @@ class DSpineModel(DFlashModel):
             ),
         ).reshape(-1, self.block_size - 1, last_hidden_states.shape[-1])
         teacher_logits = F.linear(teacher_hidden, lm_head_weight)
-        # teacher_probs is still needed for the refinement candidate mass; the
-        # tiled L1 path avoids materializing draft_probs and its backward.
-        teacher_probs = torch.softmax(teacher_logits.float(), dim=-1)
+        teacher_lse = None
         if use_sm90_tiled_l1(draft_logits, teacher_logits):
             # Keep the Triton-dependent import out of CPU-only installs, as
             # DSpark does; the fallback must import and run without Triton.
             from aspec.models.ops.tiled_l1 import tiled_l1_from_logits
 
-            l1_per_token = tiled_l1_from_logits(draft_logits, teacher_logits)
+            # The tiled epilogue also returns the teacher row log-sum-exp, so the
+            # shortlist mass below does not need a full [rows, vocab] softmax.
+            l1_per_token, teacher_lse = tiled_l1_from_logits(
+                draft_logits, teacher_logits, return_teacher_lse=True
+            )
             self.l1_loss_backend = "tiled_fp32"
         else:
+            teacher_probs = torch.softmax(teacher_logits.float(), dim=-1)
             draft_probs = torch.softmax(draft_logits.float(), dim=-1)
             l1_per_token = (draft_probs - teacher_probs).abs().sum(-1)
             self.l1_loss_backend = "torch"
@@ -298,8 +301,15 @@ class DSpineModel(DFlashModel):
         scores = torch.einsum(
             "...h,...kh->...k", refined, candidate_embeds
         ).float()
-        target_candidates = teacher_probs.gather(-1, candidates)
         teacher_candidate_logits = teacher_logits.gather(-1, candidates)
+        if teacher_lse is None:
+            target_candidates = teacher_probs.gather(-1, candidates)
+        else:
+            # exp(logit - logsumexp) is the same teacher probability as the
+            # gathered softmax, reconstructed from the shortlist alone.
+            target_candidates = (
+                teacher_candidate_logits.float() - teacher_lse.unsqueeze(-1)
+            ).exp()
         (
             refinement, ref_ce_sum, ref_l1_sum, ref_ce_mass, ref_l1_mass,
             ref_ce_mean, ref_l1_mean,

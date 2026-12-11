@@ -46,6 +46,32 @@ def test_tiled_l1_matches_fp64_oracle_and_bf16_gradient(vocab, scale):
     torch.testing.assert_close(actual_grad, reference_grad, atol=1e-7, rtol=0.02)
 
 
+@pytest.mark.parametrize("vocab", [4097, 151936])
+def test_tiled_l1_returns_teacher_logsumexp(vocab):
+    from aspec.models.ops.tiled_l1 import tiled_l1_from_logits
+
+    generator = torch.Generator(device="cuda").manual_seed(11)
+    draft = torch.randn(2, 3, vocab, device="cuda", dtype=torch.bfloat16,
+                        generator=generator)
+    teacher = torch.randn_like(draft)
+    # A fully masked teacher row still has to report -inf, like logsumexp.
+    teacher[0, 1] = -float("inf")
+    draft_input = draft.clone().requires_grad_()
+    loss, teacher_lse = tiled_l1_from_logits(
+        draft_input, teacher, return_teacher_lse=True)
+    expected = torch.logsumexp(teacher.float(), dim=-1)
+    torch.testing.assert_close(teacher_lse, expected, atol=2e-5, rtol=2e-5,
+                               equal_nan=True)
+    assert not teacher_lse.requires_grad
+    loss.sum().backward()
+    assert draft_input.grad is not None
+    assert torch.isfinite(draft_input.grad[0, 0]).all()
+
+    plain_input = draft.clone().requires_grad_()
+    plain = tiled_l1_from_logits(plain_input, teacher)
+    torch.testing.assert_close(plain, loss.detach(), equal_nan=True)
+
+
 def test_identical_distributions_have_zero_loss_and_gradient():
     from aspec.models.ops.tiled_l1 import tiled_l1_from_logits
 

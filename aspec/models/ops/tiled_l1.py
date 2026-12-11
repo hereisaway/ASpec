@@ -74,6 +74,17 @@ def _merge_stats(Stats, Norms, TILES: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @triton.jit
+def _teacher_lse(Norms, LSE):
+    row = tl.program_id(0)
+    # _merge_stats stores max_y and inv_y = 1 / sum(exp(y - max_y)), so the
+    # row log-sum-exp is max_y - log(inv_y). Fully masked rows stay -inf.
+    max_y = tl.load(Norms + row * 4 + 2)
+    inv_y = tl.load(Norms + row * 4 + 3)
+    lse = tl.where(max_y == -float("inf"), -float("inf"), max_y - tl.log(inv_y))
+    tl.store(LSE + row, lse)
+
+
+@triton.jit
 def _partials(X, Y, Norms, Parts, V: tl.constexpr, TILES: tl.constexpr, BLOCK: tl.constexpr, Index=None):
     row, tile = tl.program_id(0), tl.program_id(1)
     row = row.to(tl.int64)
@@ -129,7 +140,8 @@ def _backward(X, Y, Norms, Mean, Grad, DX, V: tl.constexpr, BLOCK: tl.constexpr,
 
 class _TiledL1(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, logits: torch.Tensor, target: torch.Tensor, indices, replay_cache):
+    def forward(ctx, logits: torch.Tensor, target: torch.Tensor, indices, replay_cache,
+                return_teacher_lse):
         vocab = logits.shape[-1]
         rows = logits.numel() // vocab
         tiles = triton.cdiv(vocab, _BLOCK)
@@ -158,13 +170,24 @@ class _TiledL1(torch.autograd.Function):
             if replay_cache is not None:
                 replay_cache["statistics"] = norms, mean, loss.detach()
                 replay_cache["vocab"] = vocab
+        teacher_lse = None
+        if return_teacher_lse:
+            teacher_lse = torch.empty(rows, device=logits.device, dtype=torch.float32)
+            with torch.cuda.device(logits.device):
+                _teacher_lse[(rows,)](norms, teacher_lse)
         ctx.save_for_backward(logits, target, norms, mean, indices)
         # A new view keeps the detached cache free of an output's grad_fn.
-        return loss.view_as(loss)
+        loss = loss.view_as(loss)
+        if teacher_lse is None:
+            return loss
+        teacher_lse = teacher_lse.view(logits.shape[:-1])
+        ctx.mark_non_differentiable(teacher_lse)
+        return loss, teacher_lse
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, gradient):
+    def backward(ctx, *grads):
+        gradient = grads[0]
         logits, target, norms, mean, indices = ctx.saved_tensors
         vocab = logits.shape[-1]
         rows = logits.numel() // vocab
@@ -174,12 +197,13 @@ class _TiledL1(torch.autograd.Function):
                 logits, target, norms, mean, gradient.contiguous(), grad_logits, vocab, _BLOCK, indices,
                 enable_fp_fusion=False,
             )
-        return grad_logits, None, None, None
+        return grad_logits, None, None, None, None
 
 
 def tiled_l1_from_logits(logits: torch.Tensor, target: torch.Tensor, *,
                          target_indices: torch.Tensor | None = None,
-                         _replay_cache: dict | None = None) -> torch.Tensor:
+                         _replay_cache: dict | None = None,
+                         return_teacher_lse: bool = False):
     """First-order L1 from compact logits and a frozen teacher.
 
     Optional flat int64 indices map each Draft row to a row in a 2D teacher
@@ -189,6 +213,10 @@ def tiled_l1_from_logits(logits: torch.Tensor, target: torch.Tensor, *,
     The internal replay cache belongs to one checkpointed head invocation and
     its deterministic recomputation only. It retains eight FP32 scalars per row,
     never logits/probabilities, and must not be shared across training forwards.
+
+    With ``return_teacher_lse=True`` the per-row teacher log-sum-exp is returned
+    as a second output, so callers can reconstruct shortlist probabilities
+    without materializing the full-vocabulary teacher softmax.
     """
     if not logits.is_cuda or target.device != logits.device:
         raise ValueError("tiled L1 requires CUDA logits on one device")
@@ -210,4 +238,5 @@ def tiled_l1_from_logits(logits: torch.Tensor, target: torch.Tensor, *,
                 or target_indices.ndim != 1 or not target_indices.is_contiguous()
                 or target_indices.numel() != logits.numel() // logits.shape[-1]):
             raise ValueError("indexed teacher requires a nonempty 2D table and one contiguous CUDA int64 index per Draft row")
-    return _TiledL1.apply(logits, target, target_indices, _replay_cache)
+    return _TiledL1.apply(logits, target, target_indices, _replay_cache,
+                          return_teacher_lse)

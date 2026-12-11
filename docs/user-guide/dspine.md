@@ -55,8 +55,10 @@ materializing FP32 draft/teacher probability tensors, and reconstructs the
 backward probabilities from those statistics. CPU, non-BF16, non-SM90,
 non-contiguous and whole-model compile inputs keep the PyTorch softmax L1
 reference. `DSpineModel.l1_loss_backend` reports `tiled_fp32` or `torch`.
-`teacher_probs` is still materialized for the refinement candidate mass; a
-later increment can remove it.
+On the tiled path the same epilogue returns the per-row teacher log-sum-exp, so
+the refinement candidate mass is reconstructed from the shortlist as
+`exp(logit - logsumexp)` instead of materializing a full-vocabulary
+`teacher_probs` tensor. The PyTorch fallback keeps the explicit softmax.
 
 Loss-only benchmark on one H100 PCIe (128 blocks x 15 positions = 1920 rows,
 vocab 151936, five warmup and twenty measured iterations) via
@@ -87,8 +89,22 @@ on the same H100 PCIe and software versions as above measured:
 
 The real path is about 1.12x faster and uses about 2.33 GB less peak extra;
 loss matched exactly and the full parameter-gradient relative L2 delta was
-`1.3e-4`. `teacher_probs` is still materialized for the refinement candidate
-mass in both cells, so this gain is smaller than the isolated L1-cell table.
+`1.3e-4`. That run still materialized `teacher_probs` in both cells.
+
+Reusing the tiled epilogue's per-row teacher log-sum-exp for the candidate mass
+removes that tensor. A fresh run of the same script (same shape and H100 PCIe)
+measured:
+
+| Cell | Median | Peak extra |
+| --- | ---: | ---: |
+| PyTorch L1 path | 48.64 ms | 6.44 GB |
+| Tiled L1 + log-sum-exp mass | 46.28 ms | 2.35 GB |
+
+Loss matched exactly and the full parameter-gradient relative L2 delta was
+`1.3e-4`. The fused cell is about 1.05x faster in this run and uses about
+4.08 GB less peak extra than the PyTorch path, roughly 1.75 GB below the
+tiled-L1-only cell above. Timing varies between runs; the memory reduction is
+the stable result.
 
 ## Recipe and held-out observations
 

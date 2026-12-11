@@ -117,6 +117,26 @@ def test_dspine_tiled_l1_matches_reference(monkeypatch):
         _assert_gradient_close(param.grad, grads_ref[name], name)
 
 
+def test_dspine_tiled_l1_avoids_full_vocab_teacher_softmax(monkeypatch):
+    model = _make_model().to(device="cuda", dtype=torch.bfloat16)
+    inputs = _make_inputs()
+    model.train()
+    vocab = inputs["lm_head_weight"].shape[0]
+    real_softmax = torch.softmax
+    softmax_shapes = []
+
+    def spy(value, *args, **kwargs):
+        softmax_shapes.append(tuple(value.shape))
+        return real_softmax(value, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "softmax", spy)
+    loss, *_ = model(**inputs, global_step=0, total_steps=1)
+    assert model.l1_loss_backend == "tiled_fp32"
+    assert torch.isfinite(loss)
+    full_vocab = [shape for shape in softmax_shapes if shape and shape[-1] == vocab]
+    assert not full_vocab, f"full-vocabulary softmax materialized: {full_vocab}"
+
+
 def test_tiled_l1_launches_on_tensor_device():
     if torch.cuda.device_count() < 2:
         pytest.skip("two GPUs are required for the non-current-device launch")
