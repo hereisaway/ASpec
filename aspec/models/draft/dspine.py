@@ -20,6 +20,13 @@ from torch import nn
 
 from aspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
 
+# The published DSpine bridge carries these normalization constants alongside
+# the code width and message width. ASpec's trained transfer space uses its own
+# whitening, but Tencent's pinned parser requires them, so exports keep the
+# reference values instead of inventing new semantics.
+_PUBLISHED_BRIDGE_EPS = 1e-6
+_PUBLISHED_BRIDGE_KAPPA = 10.0
+
 
 @dataclass(frozen=True)
 class DSpineOptions:
@@ -145,13 +152,14 @@ def normalize_official_dspine_config(raw: dict) -> dict:
     if not isinstance(bridge, dict):
         raise ValueError("Official DSpine config has an invalid selected_prefix_code_bridge")
     # ASpec only supports causal draft blocks with independent feature writes and
-    # last-write refinement. Reject explicit published settings that disable them
-    # instead of silently normalizing them away.
+    # serial last-write refinement. Reject explicit published settings that
+    # disable them instead of silently normalizing them away.
     for key, expected in (
         ("draft_block_causal", True),
+        ("selected_prefix_decode_mode", "serial"),
         ("selected_prefix_feature_write_mode", "independent"),
         ("selected_prefix_feature_writes", True),
-        ("selected_prefix_last_write_refine", True),
+        ("selected_prefix_terminal", False),
     ):
         value = nested.get(key, expected)
         if value != expected:
@@ -163,6 +171,72 @@ def normalize_official_dspine_config(raw: dict) -> dict:
     target_depth = raw.get("num_target_layers")
     if isinstance(target_depth, bool) or not isinstance(target_depth, int) or target_depth < 1:
         raise ValueError("Official DSpine config requires the Target decoder depth")
+    num_layers = raw.get("num_hidden_layers")
+    if isinstance(num_layers, bool) or not isinstance(num_layers, int) or num_layers < 1:
+        raise ValueError("Official DSpine config requires the Draft decoder depth")
+
+    # The published config applies the bridge write at every one-based draft
+    # layer, which is exactly what the ASpec consumer does. Reject partial lists
+    # or lists copied from the Target feature layers.
+    feature_layers = nested.get("selected_prefix_feature_layers")
+    if not isinstance(feature_layers, list) or not feature_layers:
+        raise ValueError("Official DSpine config requires selected_prefix_feature_layers")
+    expected_feature_layers = list(range(1, num_layers + 1))
+    if [int(layer) for layer in feature_layers] != expected_feature_layers:
+        raise ValueError(
+            "Official DSpine config must apply the bridge write at every draft "
+            f"layer {expected_feature_layers}, got {feature_layers!r}"
+        )
+
+    # The published refinement is an exact_sender object that carries the
+    # shortlist width; older ASpec exports used a bare True. Accept both, but
+    # reject anything that disables refinement or disagrees with the second-pass
+    # width.
+    refine = nested.get("selected_prefix_last_write_refine")
+    refine_topk = None
+    if refine is not None:
+        if refine is True:
+            pass
+        elif isinstance(refine, dict):
+            if set(refine) != {"kind", "version", "head_topk", "weight"}:
+                raise ValueError(
+                    "Official DSpine config has unexpected "
+                    f"selected_prefix_last_write_refine keys: {sorted(refine)}"
+                )
+            if refine["kind"] != "exact_sender":
+                raise ValueError("Official DSpine config requires kind=exact_sender")
+            if int(refine["version"]) != 1:
+                raise ValueError("Official DSpine config has an unsupported refine version")
+            if float(refine["weight"]) <= 0:
+                raise ValueError("Official DSpine config disables last-write refinement")
+            refine_topk = int(refine["head_topk"])
+        else:
+            raise ValueError(
+                "Official DSpine config has unsupported "
+                f"selected_prefix_last_write_refine={refine!r}"
+            )
+
+    second = raw.get("code_bridge_second_pass")
+    second_topk = None
+    if second is not None:
+        if not isinstance(second, dict):
+            raise ValueError("Official DSpine config has an invalid code_bridge_second_pass")
+        if not set(second) <= {"mode", "first_exact", "head_topk"}:
+            raise ValueError(
+                "Official DSpine config has unexpected code_bridge_second_pass keys"
+            )
+        if second.get("mode") != "serial_table":
+            raise ValueError("Official DSpine config supports serial_table second pass only")
+        if int(second.get("first_exact", -1)) != num_layers - 1:
+            raise ValueError("Official DSpine config must redo the last draft layer only")
+        second_topk = int(second["head_topk"])
+
+    bridge_topk = int(bridge["head_topk"]) if "head_topk" in bridge else None
+    widths = {width for width in (bridge_topk, refine_topk, second_topk) if width is not None}
+    if len(widths) > 1:
+        raise ValueError(
+            f"Official DSpine config has inconsistent shortlist widths: {sorted(widths)}"
+        )
 
     raw["architectures"] = ["DSpineDraftModel"]
     raw["model_type"] = "dspine"
@@ -192,10 +266,12 @@ def normalize_official_dspine_config(raw: dict) -> dict:
         "candidate_mass_threshold",
     )
     # Resolve nested aliases first, then canonical nested keys. Both forms must
-    # override a flat fallback the same way.
+    # override a flat fallback the same way. In the published bridge ``code_size``
+    # is the token-code width (``transfer_rank``) and ``rank`` is the projected
+    # message width (``message_size``); they are different dimensions.
     for alias, key in (
         ("code_size", "transfer_rank"),
-        ("rank", "transfer_rank"),
+        ("rank", "message_size"),
         ("head_topk", "top_k"),
     ):
         if alias in bridge:
@@ -205,6 +281,8 @@ def normalize_official_dspine_config(raw: dict) -> dict:
             options[key] = bridge[key]
         elif key in nested:
             options[key] = nested[key]
+    if widths:
+        options["top_k"] = widths.pop()
     raw["dspine_config"] = options
     raw.pop("auto_map", None)
     raw.pop("max_window_layers", None)
@@ -225,32 +303,50 @@ def official_dspine_config(raw: dict) -> dict:
     if not isinstance(layer_ids, list) or not layer_ids:
         raise ValueError("DSpine export requires target_layer_ids")
 
+    num_layers = raw.get("num_hidden_layers")
+    if isinstance(num_layers, bool) or not isinstance(num_layers, int) or num_layers < 1:
+        raise ValueError("DSpine export requires the Draft decoder depth")
+
     options = raw.get("dspine_config") or {}
-    option_keys = (
-        "transfer_rank",
-        "message_size",
-        "top_k",
-        "ce_weight",
-        "alignment_weight",
-        "alignment_warmup_steps",
-        "replacement_layers",
-        "replacement_probability",
-        "replacement_hold_ratio",
-        "replacement_end_ratio",
-        "candidate_mass_threshold",
-    )
+    code_size = options.get("transfer_rank")
+    message_rank = options.get("message_size")
+    top_k = options.get("top_k")
+    if isinstance(code_size, bool) or not isinstance(code_size, int) or code_size < 1:
+        raise ValueError("DSpine export requires a positive transfer_rank/code_size")
+    if isinstance(message_rank, bool) or not isinstance(message_rank, int) or message_rank < 1:
+        raise ValueError("DSpine export requires a positive message_size/rank")
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+        raise ValueError("DSpine export requires a positive shortlist width")
+    mask_token_id = raw.get("mask_token_id")
+    if (
+        isinstance(mask_token_id, bool)
+        or not isinstance(mask_token_id, int)
+        or mask_token_id < 0
+    ):
+        raise ValueError("DSpine export requires mask_token_id")
+
     nested = {
         "selected_prefix_code_bridge": {
-            key: options[key] for key in option_keys if key in options
+            "code_size": code_size,
+            "rank": message_rank,
+            "eps": _PUBLISHED_BRIDGE_EPS,
+            "kappa": _PUBLISHED_BRIDGE_KAPPA,
         },
         "draft_block_size": raw.get("block_size", 16),
         "draft_block_causal": True,
-        "selected_prefix_feature_layers": list(layer_ids),
+        "selected_prefix_decode_mode": "serial",
+        "selected_prefix_feature_layers": list(range(1, num_layers + 1)),
         "selected_prefix_feature_write_mode": "independent",
         "selected_prefix_feature_writes": True,
-        "selected_prefix_last_write_refine": True,
-        "code_bridge_second_pass": True,
+        "selected_prefix_last_write_refine": {
+            "kind": "exact_sender",
+            "version": 1,
+            "head_topk": top_k,
+            "weight": 1.0,
+        },
+        "selected_prefix_terminal": False,
         "target_layer_ids": list(layer_ids),
+        "mask_token_id": mask_token_id,
     }
     raw["architectures"] = ["DFlashDraftModel"]
     raw["model_type"] = "qwen3"

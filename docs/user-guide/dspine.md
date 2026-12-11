@@ -151,8 +151,13 @@ asset that strictly reloads every tensor, including the persistent
 writes and gates. The frozen Target output head is borrowed, not stored, so the
 native manifest lists it under `borrowed_tensors`. The published checkpoint's
 `dflash_config.selected_prefix_code_bridge` layout is normalized into ASpec's
-flat `dspine_config` on load, and `official_dspine_config` maps it back on request;
-the decoder-depth/`target_layer_ids` swap follows the Domino export contract.
+flat `dspine_config` on load, and `official_dspine_config` maps it back on request.
+The bridge keeps the token-code width (`code_size`, ASpec `transfer_rank`)
+separate from the projected message width (`rank`, ASpec `message_size`); the
+`exact_sender` last-write refinement object supplies the shortlist width
+(`head_topk`, ASpec `top_k`), and the bridge write covers every one-based draft
+layer. A pinned Tencent `config.json` round-trips in both directions, and the
+decoder-depth/`target_layer_ids` swap follows the Domino export contract.
 SGLang serving export fails closed because the published layout uses a
 serving-specific candidate sampler that ASpec does not represent; use
 `--format aspec`.

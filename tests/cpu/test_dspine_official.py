@@ -3,6 +3,9 @@
 
 """Published DSpine config layout maps to and from ASpec's flat layout."""
 
+import json
+from pathlib import Path
+
 import pytest
 
 from aspec.models.draft.auto import AutoDraftModelConfig, normalize_published_draft_config
@@ -11,6 +14,54 @@ from aspec.models.draft.dspine import (
     normalize_official_dspine_config,
     official_dspine_config,
 )
+
+_TENCENT_FIXTURE = (
+    Path(__file__).with_name("fixtures") / "tencent_qwen3_8b_dspine_config.json"
+)
+
+
+def _parse_with_tencent(raw):
+    """Pinned subset of Tencent/DSpine 75cade7 ``dspine_mlx/config.py``.
+
+    Kept independent of ASpec's normalizer so a self-generated export cannot
+    agree with itself by construction.
+    """
+    dflash = raw["dflash_config"]
+    assert dflash["draft_block_causal"] is True
+    assert dflash["selected_prefix_decode_mode"] == "serial"
+    assert dflash["selected_prefix_feature_writes"] is True
+    assert dflash["selected_prefix_feature_write_mode"] == "independent"
+    assert dflash["selected_prefix_terminal"] is False
+    bridge = dflash["selected_prefix_code_bridge"]
+    code_size = int(bridge["code_size"])
+    rank = int(bridge["rank"])
+    assert code_size > 0 and rank > 0 and float(bridge["eps"]) > 0
+    num_layers = int(raw["num_hidden_layers"])
+    feature_layers = tuple(
+        int(layer) - 1 for layer in dflash["selected_prefix_feature_layers"]
+    )
+    assert feature_layers == tuple(range(num_layers))
+    refine = dflash["selected_prefix_last_write_refine"]
+    assert set(refine) == {"kind", "version", "head_topk", "weight"}
+    assert refine["kind"] == "exact_sender"
+    assert int(refine["version"]) == 1
+    assert float(refine["weight"]) >= 0
+    head_topk = int(refine["head_topk"])
+    second = raw.get("code_bridge_second_pass")
+    if second is not None:
+        assert second["mode"] == "serial_table"
+        assert int(second["first_exact"]) == num_layers - 1
+        assert int(second["head_topk"]) == head_topk
+    return {
+        "code_size": code_size,
+        "rank": rank,
+        "feature_layers": feature_layers,
+        "head_topk": head_topk,
+        "target_layer_ids": tuple(int(x) for x in dflash["target_layer_ids"]),
+        "num_target_layers": int(raw["num_target_layers"]),
+        "block_size": int(raw["block_size"]),
+        "mask_token_id": int(dflash["mask_token_id"]),
+    }
 
 
 def _flat_config():
@@ -59,13 +110,64 @@ def test_official_config_roundtrip_preserves_effective_semantics():
     assert official["model_type"] == "qwen3"
     assert official["num_target_layers"] == 6
     nested = official["dflash_config"]
-    assert "selected_prefix_code_bridge" in nested
-    assert nested["selected_prefix_feature_layers"] == [1, 4]
+    bridge = nested["selected_prefix_code_bridge"]
+    assert bridge["code_size"] == 8
+    assert bridge["rank"] == 8
+    assert bridge["eps"] == 1e-6
+    assert nested["selected_prefix_feature_layers"] == [1, 2]
+    assert nested["selected_prefix_last_write_refine"] == {
+        "kind": "exact_sender",
+        "version": 1,
+        "head_topk": 4,
+        "weight": 1.0,
+    }
 
     flat = normalize_official_dspine_config(official)
     expected = DSpineConfig.from_dict(_flat_config()).to_dict()
     actual = DSpineConfig.from_dict(flat).to_dict()
     assert expected == actual
+
+
+def test_pinned_tencent_config_roundtrips_both_directions():
+    raw = json.loads(_TENCENT_FIXTURE.read_text(encoding="utf-8"))
+
+    config = AutoDraftModelConfig.from_dict(raw)
+    assert isinstance(config, DSpineConfig)
+    assert config.dspine_config["transfer_rank"] == 1024
+    assert config.dspine_config["message_size"] == 512
+    assert config.dspine_config["top_k"] == 16
+    assert config.target_layer_ids == [1, 9, 17, 25, 33]
+    assert config.num_target_layers == 5
+    assert config.target_num_hidden_layers == 36
+
+    exported = official_dspine_config(config.to_dict())
+    parsed = _parse_with_tencent(exported)
+    assert parsed["code_size"] == 1024
+    assert parsed["rank"] == 512
+    assert parsed["head_topk"] == 16
+    assert parsed["feature_layers"] == tuple(range(5))
+    assert parsed["target_layer_ids"] == (1, 9, 17, 25, 33)
+    assert parsed["num_target_layers"] == 36
+    assert parsed["block_size"] == 16
+    assert parsed["mask_token_id"] == 151669
+
+
+def test_normalizer_maps_code_and_message_widths_separately():
+    official = _official_config()
+    bridge = official["dflash_config"]["selected_prefix_code_bridge"]
+    bridge["code_size"] = 6
+    bridge["rank"] = 5
+    official.pop("dspine_config")
+    flat = normalize_official_dspine_config(official)
+    assert flat["dspine_config"]["transfer_rank"] == 6
+    assert flat["dspine_config"]["message_size"] == 5
+
+
+def test_normalizer_rejects_partial_feature_layers():
+    official = _official_config()
+    official["dflash_config"]["selected_prefix_feature_layers"] = [1, 4]
+    with pytest.raises(ValueError, match="every draft layer"):
+        normalize_official_dspine_config(official)
 
 
 def test_normalizer_dispatches_from_published_layout():
@@ -77,16 +179,42 @@ def test_normalizer_dispatches_from_published_layout():
 def test_normalizer_accepts_bridge_aliases_and_defaults():
     official = _official_config()
     bridge = official["dflash_config"]["selected_prefix_code_bridge"]
-    bridge["code_size"] = bridge.pop("transfer_rank")
-    bridge["head_topk"] = bridge.pop("top_k")
     bridge["code_size"] = 6
+    bridge["rank"] = 5
     bridge["head_topk"] = 9
+    official["dflash_config"]["selected_prefix_last_write_refine"]["head_topk"] = 9
     official["dflash_config"].pop("draft_block_causal")
     official.pop("dspine_config")
     flat = normalize_official_dspine_config(official)
     assert flat["dspine_config"]["transfer_rank"] == 6
+    assert flat["dspine_config"]["message_size"] == 5
     assert flat["dspine_config"]["top_k"] == 9
     assert flat["is_causal"] is True
+
+
+@pytest.mark.parametrize(
+    "refine",
+    [
+        False,
+        {"kind": "approx", "version": 1, "head_topk": 4, "weight": 1.0},
+        {"kind": "exact_sender", "version": 2, "head_topk": 4, "weight": 1.0},
+        {"kind": "exact_sender", "version": 1, "head_topk": 4, "weight": 0.0},
+        {"kind": "exact_sender", "version": 1, "head_topk": 4},
+    ],
+)
+def test_normalizer_rejects_unsupported_refine(refine):
+    official = _official_config()
+    official["dflash_config"]["selected_prefix_last_write_refine"] = refine
+    with pytest.raises(ValueError):
+        normalize_official_dspine_config(official)
+
+
+def test_normalizer_rejects_inconsistent_shortlist_widths():
+    official = _official_config()
+    official["dflash_config"]["selected_prefix_code_bridge"]["head_topk"] = 4
+    official["dflash_config"]["selected_prefix_last_write_refine"]["head_topk"] = 8
+    with pytest.raises(ValueError, match="inconsistent shortlist widths"):
+        normalize_official_dspine_config(official)
 
 
 def test_normalizer_rejects_unsupported_published_semantics():
