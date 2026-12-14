@@ -18,6 +18,9 @@ from aspec.models.draft.dspine import (
 _TENCENT_FIXTURE = (
     Path(__file__).with_name("fixtures") / "tencent_qwen3_8b_dspine_config.json"
 )
+_ASPEC_RECIPE_CONFIG = (
+    Path(__file__).parents[2] / "aspec" / "config" / "dspine_qwen3_8b_draft_config.json"
+)
 
 
 def _parse_with_tencent(raw):
@@ -150,6 +153,25 @@ def test_pinned_tencent_config_roundtrips_both_directions():
     assert parsed["num_target_layers"] == 36
     assert parsed["block_size"] == 16
     assert parsed["mask_token_id"] == 151669
+
+
+def test_export_from_aspec_recipe_config_is_tencent_parseable():
+    raw = json.loads(_ASPEC_RECIPE_CONFIG.read_text(encoding="utf-8"))
+    exported = official_dspine_config(raw)
+    assert exported["head_dim"] == 128
+    parsed = _parse_with_tencent(exported)
+    assert parsed["code_size"] == 1024
+    assert parsed["rank"] == 512
+    assert parsed["head_topk"] == 16
+    assert parsed["feature_layers"] == tuple(range(5))
+    assert parsed["target_layer_ids"] == (1, 9, 17, 25, 33)
+
+
+def test_export_rejects_published_incompatible_top_k():
+    raw = json.loads(_ASPEC_RECIPE_CONFIG.read_text(encoding="utf-8"))
+    raw["dspine_config"]["top_k"] = 9
+    with pytest.raises(ValueError, match="power of two"):
+        official_dspine_config(raw)
 
 
 def test_normalizer_maps_code_and_message_widths_separately():

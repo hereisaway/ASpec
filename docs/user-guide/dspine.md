@@ -145,8 +145,9 @@ acceptance.
 
 ## Native export and proposal consumer
 
-`aspec recipes export dspine` (or `convert_to_hf --format aspec`) writes a native
-asset that strictly reloads every tensor, including the persistent
+`aspec recipes export --checkpoint <checkpoint_dir> --output <asset_dir>` (or
+`convert_to_hf --format aspec`) writes a native asset that strictly reloads every
+tensor, including the persistent
 `transfer_codes`, `transfer_ready` flag and the adjacent-injection readouts,
 writes and gates. The frozen Target output head is borrowed, not stored, so the
 native manifest lists it under `borrowed_tensors`. The published checkpoint's

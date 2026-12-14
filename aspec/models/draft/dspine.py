@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from aspec.config.draft_attention import resolve_draft_head_layout
 from aspec.models.draft.dflash import DFlashConfig, DFlashDraftModel
 
 # The published DSpine bridge carries these normalization constants alongside
@@ -317,6 +318,11 @@ def official_dspine_config(raw: dict) -> dict:
         raise ValueError("DSpine export requires a positive message_size/rank")
     if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
         raise ValueError("DSpine export requires a positive shortlist width")
+    if top_k < 2 or top_k > 64 or top_k & (top_k - 1):
+        raise ValueError(
+            "DSpine published export requires top_k to be a power of two in [2, 64]; "
+            "keep the wider native range with --format aspec"
+        )
     mask_token_id = raw.get("mask_token_id")
     if (
         isinstance(mask_token_id, bool)
@@ -324,6 +330,9 @@ def official_dspine_config(raw: dict) -> dict:
         or mask_token_id < 0
     ):
         raise ValueError("DSpine export requires mask_token_id")
+    head_dim = resolve_draft_head_layout(raw)["head_dim"]
+    if head_dim is None:
+        raise ValueError("DSpine export requires a resolved head_dim")
 
     nested = {
         "selected_prefix_code_bridge": {
@@ -351,6 +360,7 @@ def official_dspine_config(raw: dict) -> dict:
     raw["architectures"] = ["DFlashDraftModel"]
     raw["model_type"] = "qwen3"
     raw["num_target_layers"] = target_depth
+    raw["head_dim"] = head_dim
     raw["dflash_config"] = nested
     raw.pop("auto_map", None)
     return raw
