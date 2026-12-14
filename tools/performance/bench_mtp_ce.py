@@ -6,8 +6,9 @@
 Measures a single 128-row MTP loss chunk (LM head projection + CE + argmax)
 with the PyTorch reference and the fused ``medusa_head_ce`` epilogue. It does
 not run the Draft backbone, Target features, transport or an optimizer step.
-The run fails if the fused loss or gradient fingerprint diverges from the
-reference, so the timings always describe the same objective.
+The run fails if the fused loss or elementwise feature-gradient relative-L2
+diverges from the reference, so the timings always describe the same objective.
+Gradient agreement is checked in an untimed pass outside the peak-memory window.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import torch.nn.functional as F
 from aspec.models.ops.medusa_ce import medusa_head_ce, use_fused_medusa_ce
 
 _PARITY_TOL = 1e-2
+_GRAD_PARITY_TOL = 1e-2
 
 
 def _summary(values):
@@ -113,6 +115,25 @@ def _run_cell(name, args, inputs, loss_fn):
     }
 
 
+def _gradient_parity(inputs):
+    """Untimed relative-L2 error between reference and fused feature grads."""
+    features, weight, targets = inputs
+    reference = features.detach().clone().requires_grad_(True)
+    reference_loss, _ = _reference_loss(reference, weight, targets)
+    reference_loss.backward()
+    reference_grad = reference.grad.detach().float().clone()
+    del reference, reference_loss
+
+    fused = features.detach().clone().requires_grad_(True)
+    fused_loss, _ = _fused_loss(fused, weight, targets)
+    fused_loss.backward()
+    error = ((fused.grad.float() - reference_grad).norm()
+             / reference_grad.norm().clamp_min(1e-12))
+    del fused, fused_loss
+    torch.cuda.empty_cache()
+    return float(error)
+
+
 def main():
     args = _arguments()
     if not torch.cuda.is_available():
@@ -126,6 +147,10 @@ def main():
         torch.cuda.empty_cache()
         results.append(_run_cell(name, args, inputs, loss_fn))
         torch.cuda.synchronize()
+
+    # Untimed gradient agreement, outside the timed and peak-memory windows.
+    torch.cuda.empty_cache()
+    grad_rel_l2 = _gradient_parity(inputs)
 
     reference, fused = results
     loss_rel = abs(fused["fingerprint"]["loss"] - reference["fingerprint"]["loss"]) / max(
@@ -149,17 +174,24 @@ def main():
             "saving_bytes": reference["peak_extra_bytes"] - fused["peak_extra_bytes"],
             "loss_rel_delta": loss_rel,
             "grad_norm_rel_delta": grad_rel,
+            "feature_grad_rel_l2": grad_rel_l2,
         },
         "parity_tolerance": _PARITY_TOL,
+        "gradient_parity_tolerance": _GRAD_PARITY_TOL,
     }
     text = json.dumps(report, indent=2, sort_keys=True)
     print(text)
     with open(args.out, "w", encoding="utf-8") as handle:
         handle.write(text + "\n")
-    if not (loss_rel <= _PARITY_TOL and grad_rel <= _PARITY_TOL):
+    if not (
+        loss_rel <= _PARITY_TOL
+        and grad_rel <= _PARITY_TOL
+        and grad_rel_l2 <= _GRAD_PARITY_TOL
+    ):
         raise SystemExit(
-            f"fused loss/gradient fingerprint diverged from the reference beyond "
-            f"{_PARITY_TOL:g}; the timings in {args.out} do not describe the same objective")
+            f"fused loss/gradient diverged from the reference beyond the "
+            f"documented tolerances; the timings in {args.out} do not describe "
+            f"the same objective")
 
 
 if __name__ == "__main__":

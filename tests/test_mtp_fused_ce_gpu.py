@@ -31,6 +31,10 @@ class _Draft(nn.Module):
         super().__init__()
         self.config = SimpleNamespace(num_hidden_layers=1)
         self.lm_head = nn.Linear(hidden, vocab, bias=False)
+        self.scale = nn.Parameter(torch.ones(1))
+
+    def predict(self, state, ids, positions, layout, *, depth):
+        return state * self.scale
 
 
 def _wrapper():
@@ -83,3 +87,58 @@ def test_mtp_loss_chunk_small_rows_use_reference(monkeypatch):
     assert torch.isfinite(loss) and torch.isfinite(hits)
     loss.backward()
     assert torch.isfinite(features.grad).all()
+
+
+def _integration_setup(seed=3):
+    torch.manual_seed(seed)
+    draft = _Draft()
+    draft.lm_head.weight.requires_grad_(False)
+    wrapper = MTPModel(draft, length=1).to(device="cuda", dtype=torch.bfloat16)
+    n = 192
+    ids = torch.randint(0, 32, (1, n), device="cuda")
+    hidden = torch.randn(1, n, 16, device="cuda", dtype=torch.bfloat16)
+    mask = torch.ones(1, n, device="cuda", dtype=torch.bool)
+    attn = torch.ones(1, n, device="cuda")
+    positions = torch.arange(n, device="cuda")
+    from aspec.models.ops.eagle_thd import EagleTHDLayout
+    layout = EagleTHDLayout([n], ids.flatten(), mask.flatten(), positions)
+    return wrapper, ids, hidden, mask, attn, layout
+
+
+def _run_integration(wrapper, ids, hidden, mask, attn, layout, thd):
+    if thd:
+        out = wrapper(None, hidden, None, None, thd_layout=layout)
+    else:
+        out = wrapper(ids, hidden, mask, attn)
+    losses, _, accs, counts, _ = out
+    total = sum(losses)
+    total.backward()
+    grad = wrapper.draft_model.scale.grad.detach().clone()
+    return total.detach(), accs[0].detach(), counts[0], grad
+
+
+@pytest.mark.parametrize("thd", [False, True])
+def test_mtp_integration_matches_reference_with_frozen_head(monkeypatch, thd):
+    wrapper, ids, hidden, mask, attn, layout = _integration_setup()
+    real_use = mtp_module.use_fused_medusa_ce
+    real_medusa = mtp_module.medusa_head_ce
+    calls = []
+
+    def counted_medusa(*args, **kwargs):
+        calls.append(1)
+        return real_medusa(*args, **kwargs)
+
+    monkeypatch.setattr(mtp_module, "use_fused_medusa_ce", lambda *a, **k: False)
+    ref = _run_integration(wrapper, ids, hidden, mask, attn, layout, thd)
+    assert not calls
+
+    wrapper.zero_grad(set_to_none=True)
+    monkeypatch.setattr(mtp_module, "use_fused_medusa_ce", real_use)
+    monkeypatch.setattr(mtp_module, "medusa_head_ce", counted_medusa)
+    fused = _run_integration(wrapper, ids, hidden, mask, attn, layout, thd)
+
+    assert calls, "the integration run must exercise the fused CE path"
+    torch.testing.assert_close(fused[0], ref[0], rtol=2e-2, atol=2e-3)
+    torch.testing.assert_close(fused[1], ref[1])
+    assert fused[2] == ref[2]
+    _assert_gradient_close(fused[3], ref[3], "integration scale")
