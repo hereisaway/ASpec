@@ -152,12 +152,32 @@ def normalize_official_dspine_config(raw: dict) -> dict:
     bridge = nested.get("selected_prefix_code_bridge") or {}
     if not isinstance(bridge, dict):
         raise ValueError("Official DSpine config has an invalid selected_prefix_code_bridge")
+    # ASpec trains with the reference bridge normalization constants and writes
+    # them back on export, so a different declared value would be silently
+    # rewritten. Reject it instead.
+    for key, reference in (
+        ("eps", _PUBLISHED_BRIDGE_EPS),
+        ("kappa", _PUBLISHED_BRIDGE_KAPPA),
+    ):
+        value = bridge.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(
+                f"Official DSpine config has invalid selected_prefix_code_bridge.{key}={value!r}"
+            )
+        if float(value) != reference:
+            raise ValueError(
+                f"Official DSpine config has unsupported selected_prefix_code_bridge.{key}="
+                f"{value!r}; ASpec supports the reference value {reference}"
+            )
     # ASpec only supports causal draft blocks with independent feature writes and
     # serial last-write refinement. Reject explicit published settings that
     # disable them instead of silently normalizing them away.
     for key, expected in (
         ("draft_block_causal", True),
         ("selected_prefix_decode_mode", "serial"),
+        ("selected_prefix_feature_gt_training", True),
         ("selected_prefix_feature_write_mode", "independent"),
         ("selected_prefix_feature_writes", True),
         ("selected_prefix_terminal", False),
@@ -239,6 +259,53 @@ def normalize_official_dspine_config(raw: dict) -> dict:
             f"Official DSpine config has inconsistent shortlist widths: {sorted(widths)}"
         )
 
+    # The published teacher schedule drives the training-time correct-predecessor
+    # replacement; map it onto the equivalent ASpec replacement options instead
+    # of silently falling back to ASpec defaults.
+    teacher_options = {}
+    teacher = nested.get("selected_prefix_feature_teacher_schedule")
+    if teacher is not None:
+        if not isinstance(teacher, dict):
+            raise ValueError(
+                "Official DSpine config has an invalid "
+                "selected_prefix_feature_teacher_schedule"
+            )
+        if teacher.get("kind") != "block_bernoulli":
+            raise ValueError(
+                "Official DSpine config has unsupported "
+                f"selected_prefix_feature_teacher_schedule.kind={teacher.get('kind')!r}"
+            )
+        for published, canonical in (
+            ("peak_probability", "replacement_probability"),
+            ("hold_fraction", "replacement_hold_ratio"),
+            ("zero_fraction", "replacement_end_ratio"),
+        ):
+            value = teacher.get(published)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(
+                    "Official DSpine config has invalid "
+                    f"selected_prefix_feature_teacher_schedule.{published}={value!r}"
+                )
+            teacher_options[canonical] = float(value)
+    teacher_layers = nested.get("selected_prefix_feature_teacher_layers")
+    if teacher_layers is not None:
+        if not isinstance(teacher_layers, list):
+            raise ValueError(
+                "Official DSpine config requires selected_prefix_feature_teacher_layers"
+            )
+        try:
+            parsed_layers = [int(layer) for layer in teacher_layers]
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "Official DSpine config has invalid selected_prefix_feature_teacher_layers"
+            ) from exc
+        if parsed_layers != list(range(1, len(parsed_layers) + 1)):
+            raise ValueError(
+                "Official DSpine config supports contiguous one-based teacher layers "
+                f"starting at 1, got {teacher_layers!r}"
+            )
+        teacher_options["replacement_layers"] = len(parsed_layers)
+
     raw["architectures"] = ["DSpineDraftModel"]
     raw["model_type"] = "dspine"
     raw["is_causal"] = True
@@ -284,6 +351,7 @@ def normalize_official_dspine_config(raw: dict) -> dict:
             options[key] = nested[key]
     if widths:
         options["top_k"] = widths.pop()
+    options.update(teacher_options)
     raw["dspine_config"] = options
     raw.pop("auto_map", None)
     raw.pop("max_window_layers", None)
@@ -333,6 +401,34 @@ def official_dspine_config(raw: dict) -> dict:
     head_dim = resolve_draft_head_layout(raw)["head_dim"]
     if head_dim is None:
         raise ValueError("DSpine export requires a resolved head_dim")
+    defaults = DSpineOptions()
+    replacement_layers = options.get("replacement_layers", defaults.replacement_layers)
+    replacement_probability = options.get(
+        "replacement_probability", defaults.replacement_probability
+    )
+    replacement_hold_ratio = options.get(
+        "replacement_hold_ratio", defaults.replacement_hold_ratio
+    )
+    replacement_end_ratio = options.get(
+        "replacement_end_ratio", defaults.replacement_end_ratio
+    )
+    if (
+        isinstance(replacement_layers, bool)
+        or not isinstance(replacement_layers, int)
+        or replacement_layers < 0
+    ):
+        raise ValueError("DSpine export requires nonnegative replacement_layers")
+    for name, value in (
+        ("replacement_probability", replacement_probability),
+        ("replacement_hold_ratio", replacement_hold_ratio),
+        ("replacement_end_ratio", replacement_end_ratio),
+    ):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            raise ValueError(f"DSpine export requires a finite {name}")
 
     nested = {
         "selected_prefix_code_bridge": {
@@ -344,7 +440,15 @@ def official_dspine_config(raw: dict) -> dict:
         "draft_block_size": raw.get("block_size", 16),
         "draft_block_causal": True,
         "selected_prefix_decode_mode": "serial",
+        "selected_prefix_feature_gt_training": True,
         "selected_prefix_feature_layers": list(range(1, num_layers + 1)),
+        "selected_prefix_feature_teacher_layers": list(range(1, replacement_layers + 1)),
+        "selected_prefix_feature_teacher_schedule": {
+            "kind": "block_bernoulli",
+            "peak_probability": float(replacement_probability),
+            "hold_fraction": float(replacement_hold_ratio),
+            "zero_fraction": float(replacement_end_ratio),
+        },
         "selected_prefix_feature_write_mode": "independent",
         "selected_prefix_feature_writes": True,
         "selected_prefix_last_write_refine": {

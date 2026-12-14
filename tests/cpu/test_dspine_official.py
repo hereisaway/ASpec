@@ -142,6 +142,10 @@ def test_pinned_tencent_config_roundtrips_both_directions():
     assert config.target_layer_ids == [1, 9, 17, 25, 33]
     assert config.num_target_layers == 5
     assert config.target_num_hidden_layers == 36
+    assert config.dspine_config["replacement_probability"] == 0.5
+    assert config.dspine_config["replacement_hold_ratio"] == 1 / 6
+    assert config.dspine_config["replacement_end_ratio"] == 1 / 3
+    assert config.dspine_config["replacement_layers"] == 3
 
     exported = official_dspine_config(config.to_dict())
     parsed = _parse_with_tencent(exported)
@@ -153,6 +157,13 @@ def test_pinned_tencent_config_roundtrips_both_directions():
     assert parsed["num_target_layers"] == 36
     assert parsed["block_size"] == 16
     assert parsed["mask_token_id"] == 151669
+    assert exported["dflash_config"]["selected_prefix_feature_teacher_layers"] == [1, 2, 3]
+    assert exported["dflash_config"]["selected_prefix_feature_teacher_schedule"] == {
+        "kind": "block_bernoulli",
+        "peak_probability": 0.5,
+        "hold_fraction": 1 / 6,
+        "zero_fraction": 1 / 3,
+    }
 
 
 def test_export_from_aspec_recipe_config_is_tencent_parseable():
@@ -165,6 +176,13 @@ def test_export_from_aspec_recipe_config_is_tencent_parseable():
     assert parsed["head_topk"] == 16
     assert parsed["feature_layers"] == tuple(range(5))
     assert parsed["target_layer_ids"] == (1, 9, 17, 25, 33)
+    assert exported["dflash_config"]["selected_prefix_feature_teacher_layers"] == [1, 2, 3]
+    assert exported["dflash_config"]["selected_prefix_feature_teacher_schedule"] == {
+        "kind": "block_bernoulli",
+        "peak_probability": 0.5,
+        "hold_fraction": 1 / 6,
+        "zero_fraction": 1 / 3,
+    }
 
 
 def test_export_rejects_published_incompatible_top_k():
@@ -172,6 +190,44 @@ def test_export_rejects_published_incompatible_top_k():
     raw["dspine_config"]["top_k"] = 9
     with pytest.raises(ValueError, match="power of two"):
         official_dspine_config(raw)
+
+
+def test_normalizer_maps_published_teacher_schedule_and_layers():
+    raw = json.loads(_TENCENT_FIXTURE.read_text(encoding="utf-8"))
+    raw["dflash_config"]["selected_prefix_feature_teacher_schedule"] = {
+        "kind": "block_bernoulli",
+        "peak_probability": 0.2,
+        "hold_fraction": 0.1,
+        "zero_fraction": 0.4,
+    }
+    raw["dflash_config"]["selected_prefix_feature_teacher_layers"] = [1, 2]
+    flat = normalize_official_dspine_config(raw)
+    assert flat["dspine_config"]["replacement_probability"] == 0.2
+    assert flat["dspine_config"]["replacement_hold_ratio"] == 0.1
+    assert flat["dspine_config"]["replacement_end_ratio"] == 0.4
+    assert flat["dspine_config"]["replacement_layers"] == 2
+
+
+def test_normalizer_rejects_unsupported_teacher_schedule():
+    raw = json.loads(_TENCENT_FIXTURE.read_text(encoding="utf-8"))
+    raw["dflash_config"]["selected_prefix_feature_teacher_schedule"]["kind"] = "linear"
+    with pytest.raises(ValueError, match="teacher_schedule.kind"):
+        normalize_official_dspine_config(raw)
+
+
+def test_normalizer_rejects_noncontiguous_teacher_layers():
+    raw = json.loads(_TENCENT_FIXTURE.read_text(encoding="utf-8"))
+    raw["dflash_config"]["selected_prefix_feature_teacher_layers"] = [2, 3]
+    with pytest.raises(ValueError, match="teacher layers"):
+        normalize_official_dspine_config(raw)
+
+
+@pytest.mark.parametrize("field,value", [("eps", 0.001), ("kappa", 1.0)])
+def test_normalizer_rejects_nonreference_bridge_constants(field, value):
+    raw = json.loads(_TENCENT_FIXTURE.read_text(encoding="utf-8"))
+    raw["dflash_config"]["selected_prefix_code_bridge"][field] = value
+    with pytest.raises(ValueError, match=f"bridge.{field}"):
+        normalize_official_dspine_config(raw)
 
 
 def test_normalizer_maps_code_and_message_widths_separately():
@@ -242,6 +298,7 @@ def test_normalizer_rejects_inconsistent_shortlist_widths():
 def test_normalizer_rejects_unsupported_published_semantics():
     for key, value in (
         ("draft_block_causal", False),
+        ("selected_prefix_feature_gt_training", False),
         ("selected_prefix_feature_write_mode", "shared"),
         ("selected_prefix_feature_writes", False),
         ("selected_prefix_last_write_refine", False),
