@@ -22,6 +22,8 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from aspec.models.ops.medusa_ce import medusa_head_ce, use_fused_medusa_ce
+
 
 def mtp_step_weights(steps, beta):
     # Scale by the largest power to avoid overflow for finite beta > 1.
@@ -44,6 +46,18 @@ class MTPModel(nn.Module):
             return checkpoint(self.draft_model.predict, state, ids, positions, layout,
                               depth=depth, use_reentrant=False)
         return self.draft_model.predict(state, ids, positions, layout, depth=depth)
+
+    def _mtp_loss_chunk(self, features, targets):
+        """Per-row MTP CE and hits, fusing the LM head when eligible."""
+        draft = self.draft_model
+        if not getattr(draft, "is_lm_head_factorized", False):
+            weight = draft.lm_head.weight
+            if use_fused_medusa_ce(features, weight, num_rows=features.shape[0]):
+                nll, hits = medusa_head_ce(features, weight, targets)
+                return nll.sum(), hits.sum()
+        logits = draft.lm_head(features)
+        return (F.cross_entropy(logits.float(), targets, reduction="sum"),
+                (logits.argmax(-1) == targets).float().sum())
 
     def forward(self, input_ids, hidden_states, loss_mask, attention_mask, thd_layout=None):
         if thd_layout is not None:
@@ -71,14 +85,12 @@ class MTPModel(nn.Module):
                 for indices in selected.split(128):
                     targets = labels.index_select(0, indices)
                     features = state[0].index_select(0, indices)
-                    def loss_chunk(features, targets):
-                        logits = self.draft_model.lm_head(features)
-                        return (F.cross_entropy(logits.float(), targets, reduction="sum"),
-                                (logits.argmax(-1) == targets).float().sum())
                     if self.training and torch.is_grad_enabled():
-                        loss, hits = checkpoint(loss_chunk, features, targets, use_reentrant=False)
+                        loss, hits = checkpoint(
+                            self._mtp_loss_chunk, features, targets,
+                            use_reentrant=False)
                     else:
-                        loss, hits = loss_chunk(features, targets)
+                        loss, hits = self._mtp_loss_chunk(features, targets)
                     sums[depth] = sums[depth] + loss
                     correct[depth] = correct[depth] + hits.detach()
                 counts[depth] = counts[depth] + selected.numel()
@@ -114,15 +126,12 @@ class MTPModel(nn.Module):
             for indices in selected.split(128):
                 targets, features = labels[indices], state[0, indices]
 
-                def loss_chunk(features, targets):
-                    logits = self.draft_model.lm_head(features)
-                    return (F.cross_entropy(logits.float(), targets, reduction="sum"),
-                            (logits.argmax(-1) == targets).float().sum())
-
                 if self.training and torch.is_grad_enabled():
-                    loss, hits = checkpoint(loss_chunk, features, targets, use_reentrant=False)
+                    loss, hits = checkpoint(
+                        self._mtp_loss_chunk, features, targets,
+                        use_reentrant=False)
                 else:
-                    loss, hits = loss_chunk(features, targets)
+                    loss, hits = self._mtp_loss_chunk(features, targets)
                 numerator, correct = numerator + loss, correct + hits.detach()
             stats = torch.stack((numerator.detach().float(), correct.float(),
                                  numerator.new_tensor(selected.numel()).float()))
