@@ -125,6 +125,35 @@ python -m tools.validation.domino_anchor_protocol verify \
 its source sample. Consuming the same file in both trainers is still required before
 claiming a matched loss-curve comparison; an identical seed alone is not enough.
 
+## DSpine decode acceptance and anchor replay
+
+Measure bounded greedy acceptance from a native `--format aspec` DSpine asset
+against a Hugging Face Target. This reference path re-runs the Target prefix on
+every step and makes no throughput or serving claim:
+
+```bash
+aspec evaluate --target /models/Qwen3-8B --draft outputs/dspine-native \
+  --data held-out.jsonl --output outputs/dspine-decode.json \
+  --samples 16 --max-new-tokens 32 --repeats 2
+```
+
+`--dspine-candidate-pool-size N` overrides the asset's configured top-k
+shortlist. The report records acceptance length as `generated_tokens /
+verifier_calls` including the bonus token, draft token acceptance rate, greedy
+equality and repeat stability.
+
+For matched ASpec/SpecForge runs, materialize and verify one canonical DSpine
+anchor stream before either framework consumes it:
+
+```bash
+python -m tools.validation.dspine_anchor_protocol build \
+  --source cache/tokenized_dataset.pt --anchors anchors.json \
+  --num-anchors 128 --block-size 16 --seed 42
+python -m tools.validation.dspine_anchor_protocol verify \
+  --source cache/tokenized_dataset.pt --anchors anchors.json \
+  --num-anchors 128 --block-size 16 --seed 42
+```
+
 ## JetSpec decode acceptance
 
 Export a JetSpec checkpoint for SGLang and run the bounded greedy decode check:

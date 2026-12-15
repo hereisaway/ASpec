@@ -219,5 +219,41 @@ a proposal beyond `max_position_embeddings`. The caller still owns the verifier,
 KV cache and acceptance.
 
 The published DSpine checkpoint layout also carries a serving-specific candidate
-sampler; SGLang decode acceptance and a bounded SpecForge comparison remain
-follow-up work.
+sampler, so SGLang serving export remains fail-closed; a bounded SpecForge
+comparison remains follow-up work.
+
+## Native decode acceptance and canonical anchors
+
+`aspec evaluate` (or `python -m aspec.commands.evaluate_dspine_acceptance`)
+accepts a native `--format aspec` DSpine asset and runs greedy speculative decode
+against a Hugging Face Target using `DSpineConsumer` for block proposals and the
+Target for verification:
+
+```bash
+aspec evaluate --target /models/Qwen3-8B --draft outputs/dspine-native \
+  --data held-out.jsonl --output outputs/dspine-decode.json \
+  --samples 16 --max-new-tokens 32 --repeats 2
+```
+
+`--dspine-candidate-pool-size` optionally overrides the asset's configured
+`top_k` shortlist width. The report records acceptance length as
+`generated_tokens / verifier_calls` (including the bonus token), draft token
+acceptance rate, greedy equality against Target-only decoding, repeat stability,
+and the prompt/asset hashes. This reference evaluator re-runs the Target prefix
+on every step; it does not claim throughput or serving quality.
+
+For matched ASpec/SpecForge runs, materialize and verify one canonical anchor
+stream before either framework consumes it:
+
+```bash
+python -m tools.validation.dspine_anchor_protocol build \
+  --source cache/tokenized_dataset.pt --anchors anchors.json \
+  --num-anchors 128 --block-size 16 --seed 42
+python -m tools.validation.dspine_anchor_protocol verify \
+  --source cache/tokenized_dataset.pt --anchors anchors.json \
+  --num-anchors 128 --block-size 16 --seed 42
+```
+
+`verify` regenerates the stream and checks every kept anchor against its source
+supervision; both trainers must consume the same anchor file before claiming a
+matched comparison.

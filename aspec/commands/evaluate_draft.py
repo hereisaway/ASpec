@@ -152,6 +152,8 @@ def main():
     parser.add_argument("--tp", type=int, default=1)
     parser.add_argument("--domino-candidate-pool-size", type=int, default=0,
                         help="Domino only: 0 scores the full vocabulary")
+    parser.add_argument("--dspine-candidate-pool-size", type=int, default=0,
+                        help="DSpine native only: 0 uses the asset's configured top-k shortlist")
     parser.add_argument("--trust-remote-code", action="store_true",
                         help="Explicitly allow code supplied by the Target checkpoint")
     parser.add_argument("--disable-thinking", action="store_true", help="match a non-thinking training corpus")
@@ -162,6 +164,32 @@ def main():
         raise ValueError("use positive budgets and a fresh output")
     if args.domino_candidate_pool_size < 0:
         raise ValueError("Domino candidate pool size must be non-negative")
+    if args.dspine_candidate_pool_size < 0:
+        raise ValueError("DSpine candidate pool size must be non-negative")
+    manifest_path = args.draft / "export_manifest.json"
+    if manifest_path.is_file():
+        early_manifest = json.loads(manifest_path.read_text())
+        if (
+            early_manifest.get("storage_format") == "aspec_native"
+            and early_manifest.get("algorithm") == "dspine"
+        ):
+            if args.tp != 1:
+                raise ValueError("native DSpine acceptance requires --tp 1")
+            from aspec.commands.evaluate_dspine_acceptance import run as run_dspine
+
+            run_dspine(argparse.Namespace(
+                draft=args.draft, target=args.target, prompts=args.data,
+                output=args.output, samples=args.samples,
+                max_new_tokens=args.max_new_tokens, repeats=args.repeats,
+                candidate_pool_size=(
+                    args.dspine_candidate_pool_size
+                    if args.dspine_candidate_pool_size > 0 else None
+                ),
+                device=None, dtype="bfloat16",
+                trust_remote_code=args.trust_remote_code,
+                disable_thinking=args.disable_thinking,
+            ))
+            return
     import sglang as sgl
     import torch
     from transformers import AutoTokenizer
