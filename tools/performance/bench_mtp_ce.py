@@ -9,6 +9,8 @@ not run the Draft backbone, Target features, transport or an optimizer step.
 The run fails if the fused loss or elementwise feature-gradient relative-L2
 diverges from the reference, so the timings always describe the same objective.
 Gradient agreement is checked in an untimed pass outside the peak-memory window.
+With ``--checkpoint`` both loss functions are wrapped in non-reentrant
+activation checkpointing, matching the MTP training path.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import sys
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from aspec.models.ops.medusa_ce import medusa_head_ce, use_fused_medusa_ce
 
@@ -46,6 +49,10 @@ def _arguments():
     parser.add_argument("--iters", type=int, default=20)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default="mtp_ce_bench.json")
+    parser.add_argument(
+        "--checkpoint", action="store_true",
+        help="wrap both loss functions in non-reentrant activation checkpointing",
+    )
     args = parser.parse_args()
     if min(args.rows, args.hidden, args.vocab, args.warmup, args.iters) <= 0:
         parser.error("rows/hidden/vocab/warmup/iters must be positive")
@@ -74,13 +81,23 @@ def _fused_loss(features, weight, targets):
     return nll.sum(), hits.sum()
 
 
+def _checkpointed_loss(loss_fn, features, weight, targets):
+    def chunk(value):
+        return loss_fn(value, weight, targets)
+
+    return checkpoint(chunk, features, use_reentrant=False)
+
+
 def _run_cell(name, args, inputs, loss_fn):
     features, weight, targets = inputs
     features = features.detach().clone().requires_grad_(True)
 
     def step():
         features.grad = None
-        loss, hits = loss_fn(features, weight, targets)
+        if args.checkpoint:
+            loss, hits = _checkpointed_loss(loss_fn, features, weight, targets)
+        else:
+            loss, hits = loss_fn(features, weight, targets)
         loss.backward()
         return loss.detach(), hits.detach()
 
@@ -115,17 +132,25 @@ def _run_cell(name, args, inputs, loss_fn):
     }
 
 
-def _gradient_parity(inputs):
+def _gradient_parity(inputs, checkpointed=False):
     """Untimed relative-L2 error between reference and fused feature grads."""
     features, weight, targets = inputs
     reference = features.detach().clone().requires_grad_(True)
-    reference_loss, _ = _reference_loss(reference, weight, targets)
+    if checkpointed:
+        reference_loss, _ = _checkpointed_loss(
+            _reference_loss, reference, weight, targets)
+    else:
+        reference_loss, _ = _reference_loss(reference, weight, targets)
     reference_loss.backward()
     reference_grad = reference.grad.detach().float().clone()
     del reference, reference_loss
 
     fused = features.detach().clone().requires_grad_(True)
-    fused_loss, _ = _fused_loss(fused, weight, targets)
+    if checkpointed:
+        fused_loss, _ = _checkpointed_loss(
+            _fused_loss, fused, weight, targets)
+    else:
+        fused_loss, _ = _fused_loss(fused, weight, targets)
     fused_loss.backward()
     error = ((fused.grad.float() - reference_grad).norm()
              / reference_grad.norm().clamp_min(1e-12))
@@ -150,7 +175,7 @@ def main():
 
     # Untimed gradient agreement, outside the timed and peak-memory windows.
     torch.cuda.empty_cache()
-    grad_rel_l2 = _gradient_parity(inputs)
+    grad_rel_l2 = _gradient_parity(inputs, checkpointed=args.checkpoint)
 
     reference, fused = results
     loss_rel = abs(fused["fingerprint"]["loss"] - reference["fingerprint"]["loss"]) / max(
@@ -163,7 +188,8 @@ def main():
                  "backbone, Target features, transport, optimizer, convergence, "
                  "acceptance or serving claims",
         "config": {"rows": args.rows, "hidden": args.hidden, "vocab": args.vocab,
-                   "warmup": args.warmup, "iters": args.iters, "seed": args.seed},
+                   "warmup": args.warmup, "iters": args.iters, "seed": args.seed,
+                   "checkpoint": bool(args.checkpoint)},
         "hardware": {"device": torch.cuda.get_device_name(0),
                      "capability": list(torch.cuda.get_device_capability(0))},
         "software": {"torch": torch.__version__, "cuda": torch.version.cuda,

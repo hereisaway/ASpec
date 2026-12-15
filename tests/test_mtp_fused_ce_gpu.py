@@ -48,7 +48,13 @@ def _assert_gradient_close(actual, expected, name):
     assert error < 2e-2, f"{name} relative norm error {error.item():.4f}"
 
 
+def _skip_below_fused_capability():
+    if torch.cuda.get_device_capability() < (8, 0):
+        pytest.skip("fused Medusa CE requires compute capability >= 8.0")
+
+
 def test_mtp_loss_chunk_fused_matches_reference():
+    _skip_below_fused_capability()
     torch.manual_seed(7)
     wrapper = _wrapper()
     weight = wrapper.draft_model.lm_head.weight
@@ -119,6 +125,7 @@ def _run_integration(wrapper, ids, hidden, mask, attn, layout, thd):
 
 @pytest.mark.parametrize("thd", [False, True])
 def test_mtp_integration_matches_reference_with_frozen_head(monkeypatch, thd):
+    _skip_below_fused_capability()
     wrapper, ids, hidden, mask, attn, layout = _integration_setup()
     real_use = mtp_module.use_fused_medusa_ce
     real_medusa = mtp_module.medusa_head_ce
