@@ -65,7 +65,7 @@ def _make_inputs(args):
 
 def _reference_loss(logits, targets, weights):
     nll = F.cross_entropy(logits, targets, reduction="none")
-    hits = (logits.float().argmax(-1) == targets).float()
+    hits = (logits.argmax(-1) == targets).float()
     return (nll * weights).sum(), (hits * weights).sum()
 
 
