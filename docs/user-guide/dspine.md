@@ -81,9 +81,11 @@ later increment can remove it.
 The packed backbone cross-entropy also uses `aspec.models.ops.fused_ce.ce_from_logits`
 when the `[rows, vocab]` BF16 logits satisfy the tiled contract (CUDA,
 `rows >= 64`, `vocab <= 2**24`, bounded backward dlogits and non-compile). It
-avoids the FP32 cross-entropy intermediate and returns argmax hits, so the
-held-out backbone accuracy no longer runs a second full-vocabulary argmax pass.
-The alignment prepass and replay both use this path. CPU, non-BF16, small
+avoids materializing the full-vocabulary `log_softmax` tensor that the BF16
+reference CE keeps for backward, while keeping the kernel reductions in FP32,
+and it returns argmax hits so the held-out backbone accuracy no longer runs a
+second full-vocabulary argmax pass. The alignment prepass and replay both use
+this path. CPU, non-BF16, small
 selections, oversized vocabulary/budgets and whole-model compile keep
 `F.cross_entropy`; `DSpineModel.ce_loss_backend` reports `tiled_fp32` or
 `torch`.
@@ -156,7 +158,7 @@ runs; the measured saving is relative to the PyTorch path.
 
 ### Backbone cross-entropy
 
-At source revision `6d23c73`, the isolated CE epilogue benchmark on one H100
+At source revision `6595093`, the isolated CE epilogue benchmark on one H100
 PCIe (Python 3.11.18, CUDA 13.0, torch 2.13.0+cu130, Triton 3.7.1; 1920 rows,
 vocab 151936, five warmup and twenty measured iterations) via
 `python tools/performance/bench_dspine_ce.py --out dspine_ce_bench.json`
@@ -164,14 +166,16 @@ measured:
 
 | Cell | Median | Peak extra |
 | --- | ---: | ---: |
-| PyTorch BF16 CE + BF16 argmax | 3.22 ms | 1.75 GB |
+| PyTorch BF16 CE + BF16 argmax | 3.21 ms | 1.75 GB |
 | Tiled `ce_from_logits` + hits | 1.69 ms | 0.58 GB |
 
-Loss differed by `7.2e-6` relative and the logits-gradient relative L2 delta
-was `2.5e-4`. The PyTorch cell includes its production BF16 argmax pass; the
-tiled epilogue returns the hits with the CE. This isolates the CE/argmax
-epilogue and excludes the Draft backbone, Target inference, transport,
-optimizer, convergence, acceptance and serving throughput.
+Loss differed by `1.1e-5` relative, the logits-gradient relative L2 delta
+was `1.2e-3`, and the weighted hit sums matched (`1293.26`). The PyTorch cell
+passes BF16 logits directly to `F.cross_entropy` without autocast and includes
+its production BF16 argmax pass; the tiled epilogue keeps reductions in FP32
+and returns the hits with the CE. This isolates the CE/argmax epilogue and
+excludes the Draft backbone, Target inference, transport, optimizer,
+convergence, acceptance and serving throughput.
 
 On the real reduced-width loss path, `python tools/performance/bench_dspine_loss.py
 --compare ce --warmup 5 --iters 50` under the same software environment (fixed
