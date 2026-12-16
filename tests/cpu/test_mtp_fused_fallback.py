@@ -88,6 +88,24 @@ def test_selected_loss_reference_fallback_chunks_large_selections(monkeypatch):
     assert torch.isfinite(features.grad).all()
 
 
+def test_selected_loss_fallback_checkpoints_each_128_chunk(monkeypatch):
+    wrapper = _wrapper().train()
+    features = torch.randn(300, 16, requires_grad=True)
+    targets = torch.randint(0, 13, (300,))
+    real_checkpoint = mtp_module.checkpoint
+    chunks = []
+
+    def recording(fn, *args, **kwargs):
+        chunks.append(args[0].shape[0])
+        return real_checkpoint(fn, *args, **kwargs)
+
+    monkeypatch.setattr(mtp_module, "checkpoint", recording)
+    loss, hits = wrapper._mtp_selected_loss(features, targets)
+    assert chunks == [128, 128, 44]
+    loss.backward()
+    assert len(chunks) >= 3 and all(size <= 128 for size in chunks)
+
+
 def test_selected_loss_small_selection_uses_reference(monkeypatch):
     wrapper = _wrapper()
     features = torch.randn(32, 16, requires_grad=True)

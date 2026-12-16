@@ -68,28 +68,42 @@ class MTPModel(nn.Module):
                 return nll.sum(), hits.sum()
         return self._reference_mtp_loss_chunk(features, targets)
 
+    def _fused_mtp_selected_loss(self, features, targets):
+        weight = self.draft_model.lm_head.weight
+        nll, hits = medusa_head_ce(
+            features,
+            weight,
+            targets,
+            save_logits=self._save_fused_logits(
+                features.shape[0], weight.shape[0]
+            ),
+        )
+        return nll.sum(), hits.sum()
+
     def _mtp_selected_loss(self, features, targets):
         """Loss and hits for all selected rows of one depth in one call."""
         draft = self.draft_model
         if not getattr(draft, "is_lm_head_factorized", False):
             weight = draft.lm_head.weight
             if use_fused_medusa_ce(features, weight, num_rows=features.shape[0]):
-                nll, hits = medusa_head_ce(
-                    features,
-                    weight,
-                    targets,
-                    save_logits=self._save_fused_logits(
-                        features.shape[0], weight.shape[0]
-                    ),
-                )
-                return nll.sum(), hits.sum()
+                if self.training and torch.is_grad_enabled():
+                    return checkpoint(
+                        self._fused_mtp_selected_loss, features, targets,
+                        use_reentrant=False)
+                return self._fused_mtp_selected_loss(features, targets)
         loss = features.new_zeros((), dtype=torch.float32)
         hits = features.new_zeros((), dtype=torch.float32)
         for start in range(0, features.shape[0], 128):
             stop = start + 128
-            chunk_loss, chunk_hits = self._reference_mtp_loss_chunk(
-                features[start:stop], targets[start:stop]
-            )
+            chunk_features = features[start:stop]
+            chunk_targets = targets[start:stop]
+            if self.training and torch.is_grad_enabled():
+                chunk_loss, chunk_hits = checkpoint(
+                    self._reference_mtp_loss_chunk, chunk_features,
+                    chunk_targets, use_reentrant=False)
+            else:
+                chunk_loss, chunk_hits = self._reference_mtp_loss_chunk(
+                    chunk_features, chunk_targets)
             loss = loss + chunk_loss
             hits = hits + chunk_hits.detach()
         return loss, hits
@@ -120,12 +134,7 @@ class MTPModel(nn.Module):
                 if selected.numel():
                     targets = labels.index_select(0, selected)
                     features = state[0].index_select(0, selected)
-                    if self.training and torch.is_grad_enabled():
-                        loss, hits = checkpoint(
-                            self._mtp_selected_loss, features, targets,
-                            use_reentrant=False)
-                    else:
-                        loss, hits = self._mtp_selected_loss(features, targets)
+                    loss, hits = self._mtp_selected_loss(features, targets)
                     sums[depth] = sums[depth] + loss
                     correct[depth] = correct[depth] + hits.detach()
                 counts[depth] = counts[depth] + selected.numel()
@@ -161,12 +170,7 @@ class MTPModel(nn.Module):
             if selected.numel():
                 targets = labels.index_select(0, selected)
                 features = state[0].index_select(0, selected)
-                if self.training and torch.is_grad_enabled():
-                    loss, hits = checkpoint(
-                        self._mtp_selected_loss, features, targets,
-                        use_reentrant=False)
-                else:
-                    loss, hits = self._mtp_selected_loss(features, targets)
+                loss, hits = self._mtp_selected_loss(features, targets)
                 numerator = numerator + loss
                 correct = correct + hits.detach()
             stats = torch.stack((numerator.detach().float(), correct.float(),

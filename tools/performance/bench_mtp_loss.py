@@ -63,6 +63,7 @@ def _arguments():
 
 
 def _make_inputs(args):
+    torch.manual_seed(args.seed)
     generator = torch.Generator(device="cuda").manual_seed(args.seed)
     draft = _Draft(args.hidden, args.vocab)
     draft.lm_head.weight.requires_grad_(False)
@@ -95,9 +96,6 @@ def _legacy_chunked_loss(wrapper, features, targets):
 
 
 def _selected_loss(wrapper, features, targets):
-    if torch.is_grad_enabled():
-        return checkpoint(wrapper._mtp_selected_loss, features, targets,
-                          use_reentrant=False)
     return wrapper._mtp_selected_loss(features, targets)
 
 
