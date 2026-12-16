@@ -120,6 +120,30 @@ The comparison above predates this optimization. Longer contexts, trainable
 teacher inputs, mixed input dtypes and the PyTorch reference retain the
 gather-before-projection path.
 
+### Teacher normalizer reuse
+
+Reusing the tiled epilogue's per-row teacher softmax normalizers
+`(max_y, inv_y)` for the refinement candidate mass reconstructs
+`exp(logit - max_y) * inv_y` from the shortlist and avoids materializing a
+full-vocabulary `teacher_probs` tensor; the PyTorch fallback keeps the explicit
+softmax. At source revision `f065f1d`, with teacher projection reuse enabled,
+`python tools/performance/bench_dspine_loss.py --warmup 5 --iters 50 --out dspine_loss_bench.json`
+on one H100 PCIe (Python 3.11.18, CUDA 13.0, torch 2.13.0+cu130, Triton 3.7.1;
+512-token context, 128 anchors x 15 positions = 1920 proposal rows, vocab
+151936, hidden 64, two layers) measured:
+
+| Cell | Median | Peak extra |
+| --- | ---: | ---: |
+| PyTorch L1 path | 52.71 ms | 6.44 GB |
+| Tiled L1 + normalizer mass | 46.57 ms | 2.35 GB |
+
+Loss matched exactly and the full parameter-gradient relative L2 delta was
+`4.3e-5`. On the same GPU, the base tiled path at `a0fda20` that still
+materialized the context-sized `teacher_probs` measured 47.16 ms median and
+2.35 GB peak extra; removing it saved about 0.6 ms, while peak extra was
+unchanged because the backward pass dominates. Timing varies across hosts and
+runs; the measured saving is relative to the PyTorch path.
+
 ## Recipe and held-out observations
 
 The catalog recipe is `configs/recipes/dspine_qwen3_8b.yaml` (Qwen3-8B Target,
