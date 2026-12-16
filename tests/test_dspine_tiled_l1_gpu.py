@@ -134,7 +134,11 @@ def test_indexed_teacher_preserves_batched_shortlists_and_gradients(monkeypatch)
     seen = []
 
     def capture(logits, target, **kwargs):
-        seen.append((target.shape, kwargs.get("target_indices")))
+        seen.append((
+            target.shape,
+            kwargs.get("target_indices"),
+            kwargs.get("return_teacher_norm"),
+        ))
         return original(logits, target, **kwargs)
 
     monkeypatch.setattr(tiled, "tiled_l1_from_logits", capture)
@@ -142,8 +146,9 @@ def test_indexed_teacher_preserves_batched_shortlists_and_gradients(monkeypatch)
     indexed[0].backward()
     grads = [p.grad.clone() for p in model.parameters() if p.grad is not None]
     model.zero_grad(set_to_none=True)
-    shape, rows = seen.pop()
+    shape, rows, teacher_norm = seen.pop()
     assert shape == (64, 4097)
+    assert teacher_norm is True
     anchors = inputs["injected_anchors"] * inputs["injected_keep_mask"]
     expected = anchors[..., None] + torch.arange(7, device="cuda")
     expected[1] += 32
@@ -153,12 +158,32 @@ def test_indexed_teacher_preserves_batched_shortlists_and_gradients(monkeypatch)
     model._reuse_context_teacher_projection = False
     expanded = model(**inputs)
     expanded[0].backward()
-    assert seen == [((16, 7, 4097), None)]
+    assert seen == [((16, 7, 4097), None, True)]
     torch.testing.assert_close(indexed, expanded)
     for actual, expected in zip(
         (p.grad for p in model.parameters() if p.grad is not None), grads, strict=True
     ):
         _assert_gradient_close(actual, expected, "indexed teacher")
+
+
+def test_dspine_tiled_l1_avoids_full_vocab_teacher_softmax(monkeypatch):
+    model = _make_model().to(device="cuda", dtype=torch.bfloat16)
+    inputs = _make_inputs()
+    model.train()
+    vocab = inputs["lm_head_weight"].shape[0]
+    real_softmax = torch.softmax
+    softmax_shapes = []
+
+    def spy(value, *args, **kwargs):
+        softmax_shapes.append(tuple(value.shape))
+        return real_softmax(value, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "softmax", spy)
+    loss, *_ = model(**inputs, global_step=0, total_steps=1)
+    assert model.l1_loss_backend == "tiled_fp32"
+    assert torch.isfinite(loss)
+    full_vocab = [shape for shape in softmax_shapes if shape and shape[-1] == vocab]
+    assert not full_vocab, f"full-vocabulary softmax materialized: {full_vocab}"
 
 
 def test_tiled_l1_launches_on_tensor_device():
@@ -188,3 +213,66 @@ def test_tiled_l1_launches_on_tensor_device():
 
     torch.testing.assert_close(fused, reference, rtol=2e-3, atol=2e-3)
     _assert_gradient_close(draft_fused.grad, expected_grad, "non-current-device draft")
+
+
+@pytest.mark.parametrize("high_candidates", [8, 9])
+def test_tiled_teacher_mass_cutoff_matches_pytorch_refinement(high_candidates):
+    from aspec.models.dspine import refinement_loss
+    from aspec.models.ops.tiled_l1 import tiled_l1_from_logits
+
+    torch.manual_seed(19)
+    vocab = 151936
+    teacher = torch.full((1, vocab), -64.0, device="cuda", dtype=torch.bfloat16)
+    teacher[0, :80000] = 64.0
+    draft = teacher.clone()
+    _, teacher_norm = tiled_l1_from_logits(
+        draft, teacher, return_teacher_norm=True)
+    max_y, inv_y = teacher_norm.unbind(dim=-1)
+    candidates = torch.cat((
+        torch.arange(high_candidates, device="cuda"),
+        torch.arange(80000, 80008, device="cuda"),
+    )).unsqueeze(0)
+    teacher_candidate_logits = teacher.gather(-1, candidates)
+    tiled_candidates = (
+        (teacher_candidate_logits.float() - max_y.unsqueeze(-1)).exp()
+        * inv_y.unsqueeze(-1)
+    )
+    reference_candidates = torch.softmax(
+        teacher.float(), dim=-1).gather(-1, candidates)
+    threshold = 1e-4
+    expected_eligible = high_candidates > 8
+    assert bool((reference_candidates.sum(-1) > threshold).item()) is expected_eligible
+    assert bool((tiled_candidates.sum(-1) > threshold).item()) is expected_eligible
+
+    proposal_labels = candidates[:, 0]
+    proposal_weights = torch.ones(1, device="cuda")
+    proposal_supervised = torch.ones(1, device="cuda", dtype=torch.bool)
+    kwargs = dict(
+        candidates=candidates,
+        teacher_candidate_logits=teacher_candidate_logits,
+        proposal_labels=proposal_labels,
+        proposal_weights=proposal_weights,
+        proposal_supervised=proposal_supervised,
+        ce_weight=0.5,
+        mass_threshold=threshold,
+    )
+    reference_scores = torch.randn(
+        1, candidates.shape[1], device="cuda", dtype=torch.float32,
+        requires_grad=True)
+    reference = refinement_loss(
+        scores=reference_scores,
+        target_candidates=reference_candidates,
+        **kwargs,
+    )
+    reference_grad = torch.autograd.grad(reference[0], reference_scores)[0]
+    tiled_scores = reference_scores.detach().clone().requires_grad_(True)
+    tiled = refinement_loss(
+        scores=tiled_scores,
+        target_candidates=tiled_candidates,
+        **kwargs,
+    )
+    tiled_grad = torch.autograd.grad(tiled[0], tiled_scores)[0]
+    assert reference[4].item() == float(expected_eligible)
+    torch.testing.assert_close(tiled[4], reference[4], rtol=0, atol=0)
+    torch.testing.assert_close(tiled[0], reference[0], rtol=1e-6, atol=1e-8)
+    torch.testing.assert_close(tiled_grad, reference_grad, rtol=1e-5, atol=1e-6)

@@ -46,6 +46,65 @@ def test_tiled_l1_matches_fp64_oracle_and_bf16_gradient(vocab, scale):
     torch.testing.assert_close(actual_grad, reference_grad, atol=1e-7, rtol=0.02)
 
 
+@pytest.mark.parametrize("vocab", [4097, 151936])
+def test_tiled_l1_returns_teacher_normalizers(vocab):
+    from aspec.models.ops.tiled_l1 import tiled_l1_from_logits
+
+    generator = torch.Generator(device="cuda").manual_seed(11)
+    draft = torch.randn(2, 3, vocab, device="cuda", dtype=torch.bfloat16,
+                        generator=generator)
+    teacher = torch.randn_like(draft)
+    # A fully masked teacher row keeps softmax's NaN probabilities instead of
+    # inventing a valid distribution.
+    teacher[0, 1] = -float("inf")
+    draft_input = draft.clone().requires_grad_()
+    loss, teacher_norm = tiled_l1_from_logits(
+        draft_input, teacher, return_teacher_norm=True)
+    max_y, inv_y = teacher_norm.unbind(dim=-1)
+    reconstructed = (
+        (teacher.float() - max_y.unsqueeze(-1)).exp()
+        * inv_y.unsqueeze(-1)
+    )
+    expected = torch.softmax(teacher.float(), dim=-1)
+    torch.testing.assert_close(reconstructed, expected, atol=2e-5, rtol=2e-5,
+                               equal_nan=True)
+    assert torch.isneginf(max_y[0, 1])
+    assert torch.isnan(inv_y[0, 1])
+    assert not teacher_norm.requires_grad
+    loss.sum().backward()
+    assert draft_input.grad is not None
+    assert torch.isfinite(draft_input.grad[0, 0]).all()
+
+    plain_input = draft.clone().requires_grad_()
+    plain = tiled_l1_from_logits(plain_input, teacher)
+    torch.testing.assert_close(plain, loss.detach(), equal_nan=True)
+
+
+def test_tiled_l1_teacher_normalizers_cover_infinite_rows():
+    from aspec.models.ops.tiled_l1 import tiled_l1_from_logits
+
+    generator = torch.Generator(device="cuda").manual_seed(13)
+    draft = torch.randn(2, 4103, device="cuda", dtype=torch.bfloat16,
+                        generator=generator)
+    teacher = torch.randn_like(draft)
+    teacher[0, 7] = float("inf")
+    teacher[1] = -float("inf")
+    _, teacher_norm = tiled_l1_from_logits(
+        draft, teacher, return_teacher_norm=True)
+    max_y, inv_y = teacher_norm.unbind(dim=-1)
+    reconstructed = (
+        (teacher.float() - max_y.unsqueeze(-1)).exp()
+        * inv_y.unsqueeze(-1)
+    )
+    expected = torch.softmax(teacher.float(), dim=-1)
+    torch.testing.assert_close(reconstructed, expected, atol=2e-5, rtol=2e-5,
+                               equal_nan=True)
+    assert torch.isposinf(max_y[0])
+    assert torch.isneginf(max_y[1])
+    assert torch.isnan(inv_y[0])
+    assert torch.isnan(inv_y[1])
+
+
 def test_identical_distributions_have_zero_loss_and_gradient():
     from aspec.models.ops.tiled_l1 import tiled_l1_from_logits
 
