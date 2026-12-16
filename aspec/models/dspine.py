@@ -19,6 +19,7 @@ from aspec.models.dflash import (
     _create_dflash_mask_mod,
 )
 from aspec.models.ops.flex_attention import compile_friendly_create_block_mask
+from aspec.models.ops.fused_ce import ce_from_logits, use_fused_ce
 from aspec.models.ops.loss import supports_sm90_tiled_l1, use_sm90_tiled_l1
 
 
@@ -101,6 +102,7 @@ class DSpineModel(DFlashModel):
                 "ce_loss_alpha=1 and l1_loss_alpha=0"
             )
         self.l1_loss_backend = "torch"
+        self.ce_loss_backend = "torch"
         self._reuse_context_teacher_projection = True
 
     def _project_teacher(self, last_hidden_states, lm_head_weight, target_indices, draft_logits):
@@ -146,6 +148,21 @@ class DSpineModel(DFlashModel):
             input_ids, last_hidden_states, attention_mask, draft_prefix,
             *packed_metadata,
         )
+
+    def _backbone_ce(self, draft_logits, proposal_labels):
+        vocab = draft_logits.shape[-1]
+        flat_logits = draft_logits.reshape(-1, vocab)
+        flat_targets = proposal_labels.reshape(-1)
+        if use_fused_ce(flat_logits, flat_targets):
+            nll, hits = ce_from_logits(flat_logits, flat_targets)
+            self.ce_loss_backend = "tiled_fp32"
+            return (
+                nll.reshape(proposal_labels.shape),
+                hits.reshape(proposal_labels.shape),
+            )
+        self.ce_loss_backend = "torch"
+        ce = F.cross_entropy(flat_logits, flat_targets, reduction="none")
+        return ce.reshape(proposal_labels.shape), None
 
     def _block_mask(self, anchors, keep, seq_len, batch, attention_mask=None):
         draft_len = anchors.shape[1] * self.block_size
@@ -303,11 +320,9 @@ class DSpineModel(DFlashModel):
         # Removing each anchor leaves a one-row gap between blocks. Pack the
         # proposals so linear can use one GEMM instead of a batch of tiny GEMMs.
         draft_logits = F.linear(hidden.contiguous(), lm_head_weight)
-        ce_per_token = F.cross_entropy(
-            draft_logits.reshape(-1, draft_logits.shape[-1]),
-            proposal_labels.reshape(-1),
-            reduction="none",
-        ).reshape(proposal_labels.shape)
+        ce_per_token, ce_hits = self._backbone_ce(
+            draft_logits, proposal_labels
+        )
         flat_weights = proposal_weights.reshape(-1)
         token_denominator = flat_weights.sum()
         ce = (ce_per_token * proposal_weights).sum()
@@ -417,9 +432,12 @@ class DSpineModel(DFlashModel):
             binary = proposal_supervised.float()
             support = binary.sum()
             count = support.clamp(min=1.0)
-            correct = (
-                (draft_logits.argmax(-1) == proposal_labels) & (binary > 0.5)
-            )
+            if ce_hits is None:
+                correct = (
+                    (draft_logits.argmax(-1) == proposal_labels) & (binary > 0.5)
+                )
+            else:
+                correct = (ce_hits > 0.5) & (binary > 0.5)
             accuracy = correct.float().sum() / count
             refined_candidates = candidates.gather(
                 -1, scores.argmax(-1, keepdim=True)

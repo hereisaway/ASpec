@@ -5,7 +5,9 @@
 
 import pytest
 import torch
+import torch.nn.functional as F
 
+import aspec.models.dspine as dspine_module
 from aspec.models.draft.dspine import (
     AdjacentInjection,
     DSpineConfig,
@@ -65,6 +67,38 @@ def make_inputs(seed=0, length=12, batch=1):
         "lm_head_weight": torch.randn(32, 16, generator=generator),
         "last_hidden_states": torch.randn(batch, length, 16, generator=generator),
     }
+
+
+def test_backbone_ce_dispatch_and_fallback_track_backend(monkeypatch):
+    model = make_model()
+    draft_logits = torch.randn(2, 3, 32)
+    proposal_labels = torch.randint(0, 32, (2, 3))
+    calls = []
+
+    def fake_fused(flat_logits, flat_targets):
+        calls.append((flat_logits.shape, flat_targets.shape))
+        return (
+            torch.ones(flat_logits.shape[0], dtype=torch.float32),
+            torch.zeros(flat_logits.shape[0], dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(dspine_module, "use_fused_ce", lambda *args, **kwargs: True)
+    monkeypatch.setattr(dspine_module, "ce_from_logits", fake_fused)
+    ce, hits = model._backbone_ce(draft_logits, proposal_labels)
+    assert calls == [((6, 32), (6,))]
+    assert model.ce_loss_backend == "tiled_fp32"
+    assert ce.shape == hits.shape == proposal_labels.shape
+    torch.testing.assert_close(ce, torch.ones(2, 3))
+    torch.testing.assert_close(hits, torch.zeros(2, 3))
+
+    monkeypatch.setattr(dspine_module, "use_fused_ce", lambda *args, **kwargs: False)
+    ce, hits = model._backbone_ce(draft_logits, proposal_labels)
+    assert model.ce_loss_backend == "torch"
+    assert hits is None
+    expected = F.cross_entropy(
+        draft_logits.reshape(-1, 32), proposal_labels.reshape(-1), reduction="none"
+    ).reshape(proposal_labels.shape)
+    torch.testing.assert_close(ce, expected, rtol=0, atol=0)
 
 
 def test_config_fails_closed_on_non_causal_and_invalid_rank():
