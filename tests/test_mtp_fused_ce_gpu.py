@@ -95,12 +95,72 @@ def test_mtp_loss_chunk_small_rows_use_reference(monkeypatch):
     assert torch.isfinite(features.grad).all()
 
 
-def _integration_setup(seed=3):
+@pytest.mark.parametrize("save_logits", [True, False])
+def test_mtp_selected_loss_uses_single_fused_call(monkeypatch, save_logits):
+    _skip_below_fused_capability()
+    torch.manual_seed(11)
+    wrapper = _wrapper()
+    weight = wrapper.draft_model.lm_head.weight
+    weight.requires_grad_(False)
+    features = torch.randn(300, 16, device="cuda", dtype=torch.bfloat16,
+                           requires_grad=True)
+    targets = torch.randint(0, weight.shape[0], (300,), device="cuda")
+    calls = []
+    real_medusa = mtp_module.medusa_head_ce
+
+    def counted_medusa(hidden, head_weight, hidden_targets, **kwargs):
+        calls.append((hidden.shape[0], kwargs.copy()))
+        return real_medusa(hidden, head_weight, hidden_targets, **kwargs)
+
+    monkeypatch.setattr(wrapper, "_save_fused_logits", lambda *_: save_logits)
+    monkeypatch.setattr(mtp_module, "medusa_head_ce", counted_medusa)
+    loss, hits = wrapper._mtp_selected_loss(features, targets)
+    assert len(calls) == 1 and calls[0] == (300, {"save_logits": save_logits})
+
+    ref_features = features.detach().clone().requires_grad_(True)
+    ref_loss = features.new_zeros((), dtype=torch.float32)
+    ref_hits = features.new_zeros((), dtype=torch.float32)
+    for start in range(0, 300, 128):
+        chunk_loss, chunk_hits = wrapper._reference_mtp_loss_chunk(
+            ref_features[start:start + 128], targets[start:start + 128])
+        ref_loss = ref_loss + chunk_loss
+        ref_hits = ref_hits + chunk_hits
+    loss.backward()
+    ref_loss.backward()
+    torch.testing.assert_close(loss, ref_loss, rtol=2e-2, atol=2e-3)
+    torch.testing.assert_close(hits, ref_hits)
+    _assert_gradient_close(features.grad, ref_features.grad,
+                           "selected fused features")
+
+
+def test_mtp_selected_loss_small_rows_use_reference(monkeypatch):
+    wrapper = _wrapper()
+    weight = wrapper.draft_model.lm_head.weight
+    features = torch.randn(40, 16, device="cuda", dtype=torch.bfloat16,
+                           requires_grad=True)
+    targets = torch.randint(0, weight.shape[0], (40,), device="cuda")
+    assert not use_fused_medusa_ce(features, weight, num_rows=40)
+
+    def reject_fused(*args, **kwargs):
+        raise AssertionError("small MTP selections must not use the fused kernel")
+
+    monkeypatch.setattr(mtp_module, "medusa_head_ce", reject_fused)
+    loss, hits = wrapper._mtp_selected_loss(features, targets)
+    ref_features = features.detach().clone().requires_grad_(True)
+    ref_loss, ref_hits = wrapper._reference_mtp_loss_chunk(ref_features, targets)
+    loss.backward()
+    ref_loss.backward()
+    torch.testing.assert_close(loss, ref_loss, rtol=0, atol=0)
+    torch.testing.assert_close(hits, ref_hits)
+    _assert_gradient_close(features.grad, ref_features.grad,
+                           "small selection reference")
+
+
+def _integration_setup(seed=3, n=300):
     torch.manual_seed(seed)
     draft = _Draft()
     draft.lm_head.weight.requires_grad_(False)
     wrapper = MTPModel(draft, length=1).to(device="cuda", dtype=torch.bfloat16)
-    n = 192
     ids = torch.randint(0, 32, (1, n), device="cuda")
     hidden = torch.randn(1, n, 16, device="cuda", dtype=torch.bfloat16)
     mask = torch.ones(1, n, device="cuda", dtype=torch.bool)
@@ -132,7 +192,7 @@ def test_mtp_integration_matches_reference_with_frozen_head(monkeypatch, thd):
     calls = []
 
     def counted_medusa(*args, **kwargs):
-        calls.append(1)
+        calls.append(args[0].shape[0])
         return real_medusa(*args, **kwargs)
 
     monkeypatch.setattr(mtp_module, "use_fused_medusa_ce", lambda *a, **k: False)
@@ -145,6 +205,7 @@ def test_mtp_integration_matches_reference_with_frozen_head(monkeypatch, thd):
     fused = _run_integration(wrapper, ids, hidden, mask, attn, layout, thd)
 
     assert calls, "the integration run must exercise the fused CE path"
+    assert all(rows == 298 for rows in calls), calls
     torch.testing.assert_close(fused[0], ref[0], rtol=2e-2, atol=2e-3)
     torch.testing.assert_close(fused[1], ref[1])
     assert fused[2] == ref[2]
