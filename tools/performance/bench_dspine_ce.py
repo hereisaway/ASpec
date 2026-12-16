@@ -26,6 +26,7 @@ from aspec.models.ops.fused_ce import ce_from_logits, use_fused_ce
 
 _LOSS_PARITY_TOL = 1e-3
 _GRAD_PARITY_TOL = 2e-2
+_HITS_PARITY_TOL = 1e-6
 
 
 def _summary(values):
@@ -57,8 +58,11 @@ def _make_inputs(args):
     generator = torch.Generator(device="cuda").manual_seed(args.seed)
     logits = torch.randn(args.rows, args.vocab, device="cuda",
                          dtype=torch.bfloat16, generator=generator)
-    targets = torch.randint(0, args.vocab, (args.rows,), device="cuda",
-                            generator=generator)
+    # Use the greedy prediction for two thirds of the rows and a different token
+    # for the rest so the untimed hit-parity check is meaningful.
+    targets = logits.argmax(-1).to(torch.int64)
+    misses = torch.arange(args.rows, device="cuda") % 3 == 0
+    targets = torch.where(misses, (targets + 1) % args.vocab, targets)
     weights = torch.rand(args.rows, device="cuda", generator=generator) + 0.5
     return logits, targets, weights
 
@@ -77,9 +81,9 @@ def _fused_loss(logits, targets, weights):
 def _gradient_fingerprint(loss_fn, inputs):
     logits, targets, weights = inputs
     logits = logits.detach().clone().requires_grad_(True)
-    loss, _ = loss_fn(logits, targets, weights)
+    loss, hits = loss_fn(logits, targets, weights)
     loss.backward()
-    return loss.detach(), logits.grad.detach().clone()
+    return loss.detach(), hits.detach(), logits.grad.detach().clone()
 
 
 def _run_cell(name, args, inputs, loss_fn):
@@ -145,11 +149,15 @@ def main():
         torch.cuda.synchronize()
 
     torch.cuda.empty_cache()
-    reference_loss, reference_grad = _gradient_fingerprint(_reference_loss, inputs)
-    fused_loss, fused_grad = _gradient_fingerprint(_fused_loss, inputs)
+    reference_loss, reference_hits, reference_grad = _gradient_fingerprint(
+        _reference_loss, inputs)
+    fused_loss, fused_hits, fused_grad = _gradient_fingerprint(
+        _fused_loss, inputs)
     loss_rel = abs(float(fused_loss) - float(reference_loss)) / max(
         abs(float(reference_loss)), 1e-12)
     grad_rel = _relative_error(fused_grad, reference_grad)
+    hits_rel = abs(float(fused_hits) - float(reference_hits)) / max(
+        abs(float(reference_hits)), 1e-12)
 
     by_cell = {result["cell"]: result for result in results}
     reference = by_cell["reference"]
@@ -187,18 +195,25 @@ def main():
             ),
             "loss_rel_delta": loss_rel,
             "grad_l2_rel_delta": grad_rel,
+            "hits_rel_delta": hits_rel,
         },
         "loss_parity_tolerance": _LOSS_PARITY_TOL,
         "gradient_parity_tolerance": _GRAD_PARITY_TOL,
+        "hits_parity_tolerance": _HITS_PARITY_TOL,
     }
     text = json.dumps(report, indent=2, sort_keys=True)
     print(text)
     with open(args.out, "w", encoding="utf-8") as handle:
         handle.write(text + "\n")
-    if not (loss_rel <= _LOSS_PARITY_TOL and grad_rel <= _GRAD_PARITY_TOL):
+    if not (
+        loss_rel <= _LOSS_PARITY_TOL
+        and grad_rel <= _GRAD_PARITY_TOL
+        and hits_rel <= _HITS_PARITY_TOL
+    ):
         raise SystemExit(
-            f"fused CE loss/gradient diverged beyond the documented tolerances; "
-            f"the timings in {args.out} do not describe the same objective"
+            f"fused CE loss/gradient/hits diverged beyond the documented "
+            f"tolerances; the timings in {args.out} do not describe the same "
+            f"objective"
         )
 
 

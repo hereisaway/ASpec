@@ -213,3 +213,59 @@ def test_dspine_ce_falls_back_for_small_selection(monkeypatch):
     assert model.ce_loss_backend == "torch"
     assert torch.isfinite(loss)
     loss.backward()
+
+
+def test_dspine_fused_ce_counts_supervised_hits_misses_and_masked(monkeypatch):
+    model = _make_model().to(device="cuda", dtype=torch.bfloat16).eval()
+    generator = torch.Generator(device="cuda").manual_seed(29)
+    anchors = torch.tensor([[0, 16, 32, 48, 64, 80, 96, 112]], device="cuda")
+    inputs = {
+        "input_ids": torch.zeros(1, 128, device="cuda", dtype=torch.long),
+        "hidden_states_list": torch.randn(
+            1, 128, 32, device="cuda", dtype=torch.bfloat16, generator=generator),
+        "loss_mask": torch.ones(1, 128, device="cuda"),
+        "lm_head_weight": torch.zeros(
+            4097, 32, device="cuda", dtype=torch.bfloat16),
+        "last_hidden_states": torch.randn(
+            1, 128, 32, device="cuda", dtype=torch.bfloat16, generator=generator),
+        "injected_anchors": anchors,
+        "injected_keep_mask": torch.ones(1, 8, dtype=torch.bool, device="cuda"),
+    }
+    # Zero logits make argmax deterministic (token 0). Position 17 is a miss in
+    # the first proposal slot, position 34 a miss in the second, and position 31
+    # is a hit masked out by loss_mask (it is also the last slot of block 1).
+    inputs["input_ids"][0, 17] = 1
+    inputs["input_ids"][0, 34] = 1
+    inputs["loss_mask"][0, 31] = 0.0
+    init_head = torch.randn(
+        4097, 32, device="cuda", dtype=torch.bfloat16, generator=generator)
+    model.draft_model.initialize_transfer_space(init_head)
+
+    expected_counts = torch.tensor([0.0] + [8.0] * 14 + [7.0], device="cuda")
+    expected_acc = torch.tensor(
+        [0.0, 7.0 / 8.0, 7.0 / 8.0] + [1.0] * 13, device="cuda")
+    real_use = dspine_module.use_fused_ce
+
+    monkeypatch.setattr(dspine_module, "use_fused_ce", real_use)
+    with torch.no_grad():
+        _, accuracy, _, acc_pp, count_pp, components, _ = model(
+            **inputs, global_step=0, total_steps=1)
+    assert model.ce_loss_backend == "tiled_fp32"
+    support = components["dspine/backbone_acc"][1]
+    hits = components["dspine/backbone_acc"][0]
+    assert float(support) == 119.0
+    assert float(hits) == 117.0
+    torch.testing.assert_close(accuracy, torch.tensor(117.0 / 119.0, device="cuda"))
+    torch.testing.assert_close(count_pp, expected_counts, rtol=0, atol=0)
+    torch.testing.assert_close(acc_pp, expected_acc, rtol=0, atol=0)
+
+    monkeypatch.setattr(dspine_module, "use_fused_ce", lambda *args, **kwargs: False)
+    with torch.no_grad():
+        _, accuracy_ref, _, acc_pp_ref, count_pp_ref, components_ref, _ = model(
+            **inputs, global_step=0, total_steps=1)
+    assert model.ce_loss_backend == "torch"
+    assert float(components_ref["dspine/backbone_acc"][0]) == 117.0
+    assert float(components_ref["dspine/backbone_acc"][1]) == 119.0
+    torch.testing.assert_close(accuracy_ref, accuracy, rtol=0, atol=0)
+    torch.testing.assert_close(count_pp_ref, expected_counts, rtol=0, atol=0)
+    torch.testing.assert_close(acc_pp_ref, expected_acc, rtol=0, atol=0)

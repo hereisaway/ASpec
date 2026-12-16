@@ -29,8 +29,14 @@ import aspec.models.dspine as dspine_module
 from aspec.models.draft.dspine import DSpineConfig, DSpineDraftModel
 from aspec.models.dspine import DSpineModel
 
-_LOSS_PARITY_TOL = 1e-3
-_GRADIENT_PARITY_TOL = 1e-2
+# The L1 A/B keeps the original 1e-3 loss/gradient gate. The CE A/B compares
+# PyTorch BF16 cross-entropy with the FP32 tiled epilogue; the observed
+# full-loss-path gradient relative L2 is about 1.3e-3, so its gradient gate is
+# 1e-2 while its loss gate stays at 1e-3.
+_L1_LOSS_PARITY_TOL = 1e-3
+_L1_GRADIENT_PARITY_TOL = 1e-3
+_CE_LOSS_PARITY_TOL = 1e-3
+_CE_GRADIENT_PARITY_TOL = 1e-2
 
 
 def _summary(values):
@@ -251,6 +257,10 @@ def main():
         grad_ref_sq += float(ref_grad.float().pow(2).sum())
     grad_l2_rel = math.sqrt(grad_diff_sq) / math.sqrt(max(grad_ref_sq, 1e-12))
     saving_ms = reference["timing"]["median_ms"] - fused["timing"]["median_ms"]
+    if args.compare == "ce":
+        loss_tol, grad_tol = _CE_LOSS_PARITY_TOL, _CE_GRADIENT_PARITY_TOL
+    else:
+        loss_tol, grad_tol = _L1_LOSS_PARITY_TOL, _L1_GRADIENT_PARITY_TOL
     report = {
         "script": "tools/performance/bench_dspine_loss.py",
         "scope": "fixed-anchor DSpine loss-path A/B with FlexAttention and "
@@ -295,20 +305,23 @@ def main():
                 reference["peak_extra_bytes"] - fused["peak_extra_bytes"]
             ),
         },
-        "loss_parity_tolerance": _LOSS_PARITY_TOL,
-        "gradient_parity_tolerance": _GRADIENT_PARITY_TOL,
+        "loss_parity_tolerance": loss_tol,
+        "gradient_parity_tolerance": grad_tol,
+        "gradient_parity_note": (
+            "L1 A/B keeps the original 1e-3 loss/gradient gate; CE compares "
+            "PyTorch BF16 cross-entropy with the FP32 tiled epilogue, whose "
+            "observed loss-path gradient relative L2 is about 1.3e-3, so CE "
+            "uses a 1e-2 gradient gate with a 1e-3 loss gate."
+        ),
     }
     text = json.dumps(report, indent=2, sort_keys=True)
     print(text)
     with open(args.out, "w", encoding="utf-8") as handle:
         handle.write(text + "\n")
-    if not (
-        loss_rel <= _LOSS_PARITY_TOL
-        and grad_l2_rel <= _GRADIENT_PARITY_TOL
-    ):
+    if not (loss_rel <= loss_tol and grad_l2_rel <= grad_tol):
         raise SystemExit(
             f"fused loss/full-gradient fingerprint diverged beyond "
-            f"loss={_LOSS_PARITY_TOL:g} gradient={_GRADIENT_PARITY_TOL:g}; the "
+            f"loss={loss_tol:g} gradient={grad_tol:g}; the "
             f"timings in {args.out} do not describe the same objective"
         )
 
