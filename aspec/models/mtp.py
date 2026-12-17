@@ -112,7 +112,7 @@ class MTPModel(nn.Module):
         if thd_layout is not None:
             return self._forward_thd(hidden_states, thd_layout)
         lengths = attention_mask.sum(-1).long().tolist()
-        zero = sum(p.reshape(-1)[0] for p in self.parameters() if p.requires_grad) * 0.0
+        zero = (sum(p.reshape(-1)[0] for p in self.parameters() if p.requires_grad) * 0.0).float()
         sums = [zero for _ in range(self.length)]
         counts = [zero.detach() for _ in range(self.length)]
         correct = [zero.detach() for _ in range(self.length)]

@@ -140,3 +140,20 @@ def test_forward_supervises_long_padded_selection_in_one_call(monkeypatch):
     sum(losses).backward()
     assert seen and all(shape == (258, 258) for shape in seen)
     assert torch.isfinite(wrapper.draft_model.scale.grad).all()
+
+
+def test_forward_padded_metrics_stay_fp32_for_empty_and_nonempty_bf16_mask():
+    wrapper = _wrapper().train().to(dtype=torch.bfloat16)
+    ids = torch.randint(0, 13, (1, 8))
+    hidden = torch.randn(1, 8, 16, dtype=torch.bfloat16)
+    attention = torch.ones(1, 8)
+
+    for mask in (torch.zeros(1, 8), torch.ones(1, 8)):
+        wrapper.zero_grad(set_to_none=True)
+        losses, detached, accs, counts, alphas = wrapper(
+            ids, hidden, mask, attention)
+        for tensor in (*losses, *detached, *accs, *counts, *alphas):
+            assert tensor.dtype == torch.float32
+        sum(losses).backward()
+        assert wrapper.draft_model.scale.grad is not None
+        assert torch.isfinite(wrapper.draft_model.scale.grad).all()

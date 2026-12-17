@@ -204,7 +204,7 @@ def main():
     print(text)
     with open(args.out, "w", encoding="utf-8") as handle:
         handle.write(text + "\n")
-    if loss_rel > _PARITY_TOL or grad_rel_l2 > _PARITY_TOL:
+    if not (loss_rel <= _PARITY_TOL and grad_rel_l2 <= _PARITY_TOL):
         raise SystemExit(
             f"selected loss or gradient diverged beyond tolerance; the timings "
             f"in {args.out} do not describe the same objective"
