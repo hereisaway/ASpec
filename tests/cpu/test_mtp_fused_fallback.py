@@ -69,7 +69,7 @@ def test_selected_loss_reference_fallback_chunks_large_selections(monkeypatch):
     features = torch.randn(300, 16, requires_grad=True)
     targets = torch.randint(0, 13, (300,))
     chunks = []
-    reference = wrapper._reference_mtp_loss_chunk
+    reference = wrapper._reference_mtp_token_loss_chunk
 
     def spy(chunk_features, chunk_targets):
         chunks.append(chunk_features.shape[0])
@@ -78,7 +78,7 @@ def test_selected_loss_reference_fallback_chunks_large_selections(monkeypatch):
     def reject_fused(*args, **kwargs):
         raise AssertionError("fused CE must not run for ineligible CPU inputs")
 
-    monkeypatch.setattr(wrapper, "_reference_mtp_loss_chunk", spy)
+    monkeypatch.setattr(wrapper, "_reference_mtp_token_loss_chunk", spy)
     monkeypatch.setattr(mtp_module, "use_fused_medusa_ce", lambda *args, **kwargs: False)
     monkeypatch.setattr(mtp_module, "medusa_head_ce", reject_fused)
     loss, hits = wrapper._mtp_selected_loss(features, targets)
@@ -128,13 +128,13 @@ def test_forward_supervises_long_padded_selection_in_one_call(monkeypatch):
     mask = torch.ones(1, 260)
     attention = torch.ones(1, 260)
     seen = []
-    selected_loss = wrapper._mtp_selected_loss
+    selected_loss = wrapper._mtp_selected_token_loss
 
     def spy(features, targets):
         seen.append((features.shape[0], targets.shape[0]))
         return selected_loss(features, targets)
 
-    monkeypatch.setattr(wrapper, "_mtp_selected_loss", spy)
+    monkeypatch.setattr(wrapper, "_mtp_selected_token_loss", spy)
     losses, *_ = wrapper(ids, hidden, mask, attention)
     assert seen == [(258, 258)]
     sum(losses).backward()
@@ -157,3 +157,48 @@ def test_forward_padded_metrics_stay_fp32_for_empty_and_nonempty_bf16_mask():
         sum(losses).backward()
         assert wrapper.draft_model.scale.grad is not None
         assert torch.isfinite(wrapper.draft_model.scale.grad).all()
+
+
+def test_fused_selected_loss_does_not_wrap_outer_checkpoint(monkeypatch):
+    wrapper = _wrapper().train()
+    features = torch.randn(300, 16, requires_grad=True)
+    targets = torch.randint(0, 13, (300,))
+    calls = []
+
+    def fake_medusa(hidden, weight, target, **kwargs):
+        calls.append((hidden.shape[0], kwargs))
+        return hidden.float().sum(-1), torch.zeros(hidden.shape[0])
+
+    def reject_checkpoint(*args, **kwargs):
+        raise AssertionError("fused selected loss must not use outer checkpoint")
+
+    monkeypatch.setattr(mtp_module, "use_fused_medusa_ce", lambda *a, **k: True)
+    monkeypatch.setattr(mtp_module, "medusa_head_ce", fake_medusa)
+    monkeypatch.setattr(mtp_module, "checkpoint", reject_checkpoint)
+    loss, hits = wrapper._mtp_selected_loss(features, targets)
+    assert calls == [(300, {"save_logits": True})]
+    loss.backward()
+    assert torch.isfinite(features.grad).all()
+    assert torch.isfinite(hits)
+
+
+def test_forward_batches_all_depths_into_one_fused_call(monkeypatch):
+    wrapper = MTPModel(_Draft(), length=3).train()
+    ids = torch.randint(0, 13, (2, 10))
+    hidden = torch.randn(2, 10, 16)
+    mask = torch.ones(2, 10)
+    attention = torch.ones(2, 10)
+    calls = []
+
+    def fake_medusa(features, weight, targets, **kwargs):
+        calls.append(features.shape[0])
+        return features.float().sum(-1), torch.zeros(features.shape[0])
+
+    monkeypatch.setattr(mtp_module, "use_fused_medusa_ce", lambda *a, **k: True)
+    monkeypatch.setattr(mtp_module, "medusa_head_ce", fake_medusa)
+    losses, detached, accs, counts, alphas = wrapper(
+        ids, hidden, mask, attention)
+    assert calls == [36]
+    assert [int(value) for value in counts] == [12, 12, 12]
+    sum(losses).backward()
+    assert torch.isfinite(wrapper.draft_model.scale.grad).all()

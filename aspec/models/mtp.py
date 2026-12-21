@@ -53,10 +53,14 @@ class MTPModel(nn.Module):
             tokens, vocab, 1, self.training and torch.is_grad_enabled()
         )
 
-    def _reference_mtp_loss_chunk(self, features, targets):
+    def _reference_mtp_token_loss_chunk(self, features, targets):
         logits = self.draft_model.lm_head(features)
-        return (F.cross_entropy(logits.float(), targets, reduction="sum"),
-                (logits.argmax(-1) == targets).float().sum())
+        return (F.cross_entropy(logits.float(), targets, reduction="none"),
+                (logits.argmax(-1) == targets).float())
+
+    def _reference_mtp_loss_chunk(self, features, targets):
+        nll, hits = self._reference_mtp_token_loss_chunk(features, targets)
+        return nll.sum(), hits.sum()
 
     def _mtp_loss_chunk(self, features, targets):
         """Per-row MTP CE and hits, fusing the LM head when eligible."""
@@ -68,9 +72,9 @@ class MTPModel(nn.Module):
                 return nll.sum(), hits.sum()
         return self._reference_mtp_loss_chunk(features, targets)
 
-    def _fused_mtp_selected_loss(self, features, targets):
+    def _fused_mtp_selected_token_loss(self, features, targets):
         weight = self.draft_model.lm_head.weight
-        nll, hits = medusa_head_ce(
+        return medusa_head_ce(
             features,
             weight,
             targets,
@@ -78,35 +82,42 @@ class MTPModel(nn.Module):
                 features.shape[0], weight.shape[0]
             ),
         )
+
+    def _fused_mtp_selected_loss(self, features, targets):
+        nll, hits = self._fused_mtp_selected_token_loss(features, targets)
         return nll.sum(), hits.sum()
 
-    def _mtp_selected_loss(self, features, targets):
-        """Loss and hits for all selected rows of one depth in one call."""
+    def _mtp_selected_token_loss(self, features, targets):
+        """Per-token NLL and hits for all selected rows in one fused call."""
         draft = self.draft_model
         if not getattr(draft, "is_lm_head_factorized", False):
             weight = draft.lm_head.weight
             if use_fused_medusa_ce(features, weight, num_rows=features.shape[0]):
-                if self.training and torch.is_grad_enabled():
-                    return checkpoint(
-                        self._fused_mtp_selected_loss, features, targets,
-                        use_reentrant=False)
-                return self._fused_mtp_selected_loss(features, targets)
-        loss = features.new_zeros((), dtype=torch.float32)
-        hits = features.new_zeros((), dtype=torch.float32)
+                return self._fused_mtp_selected_token_loss(features, targets)
+        nll_chunks = []
+        hit_chunks = []
         for start in range(0, features.shape[0], 128):
             stop = start + 128
             chunk_features = features[start:stop]
             chunk_targets = targets[start:stop]
             if self.training and torch.is_grad_enabled():
-                chunk_loss, chunk_hits = checkpoint(
-                    self._reference_mtp_loss_chunk, chunk_features,
+                chunk_nll, chunk_hits = checkpoint(
+                    self._reference_mtp_token_loss_chunk, chunk_features,
                     chunk_targets, use_reentrant=False)
             else:
-                chunk_loss, chunk_hits = self._reference_mtp_loss_chunk(
+                chunk_nll, chunk_hits = self._reference_mtp_token_loss_chunk(
                     chunk_features, chunk_targets)
-            loss = loss + chunk_loss
-            hits = hits + chunk_hits.detach()
-        return loss, hits
+            nll_chunks.append(chunk_nll)
+            hit_chunks.append(chunk_hits)
+        if not nll_chunks:
+            return (features.new_zeros((0,), dtype=torch.float32),
+                    features.new_zeros((0,), dtype=torch.float32))
+        return torch.cat(nll_chunks), torch.cat(hit_chunks)
+
+    def _mtp_selected_loss(self, features, targets):
+        """Loss and hits for all selected rows in one call."""
+        nll, hits = self._mtp_selected_token_loss(features, targets)
+        return nll.sum(), hits.sum()
 
     def forward(self, input_ids, hidden_states, loss_mask, attention_mask, thd_layout=None):
         if thd_layout is not None:
@@ -116,6 +127,9 @@ class MTPModel(nn.Module):
         sums = [zero for _ in range(self.length)]
         counts = [zero.detach() for _ in range(self.length)]
         correct = [zero.detach() for _ in range(self.length)]
+        features_by_depth = [[] for _ in range(self.length)]
+        targets_by_depth = [[] for _ in range(self.length)]
+        depth_counts = [0] * self.length
         for row, length in enumerate(lengths):
             steps = min(self.length, max(0, length - 2))
             valid_length = length - steps - 1
@@ -132,12 +146,32 @@ class MTPModel(nn.Module):
                 keep = loss_mask[row, depth + 2:depth + 2 + valid_length].bool()
                 selected = keep.nonzero().flatten()
                 if selected.numel():
-                    targets = labels.index_select(0, selected)
-                    features = state[0].index_select(0, selected)
-                    loss, hits = self._mtp_selected_loss(features, targets)
-                    sums[depth] = sums[depth] + loss
-                    correct[depth] = correct[depth] + hits.detach()
+                    features_by_depth[depth].append(
+                        state[0].index_select(0, selected))
+                    targets_by_depth[depth].append(
+                        labels.index_select(0, selected))
                 counts[depth] = counts[depth] + selected.numel()
+                depth_counts[depth] += selected.numel()
+        feature_groups = [
+            torch.cat(chunks, dim=0) for chunks in features_by_depth if chunks
+        ]
+        if feature_groups:
+            all_features = torch.cat(feature_groups, dim=0)
+            all_targets = torch.cat([
+                torch.cat(targets_by_depth[depth], dim=0)
+                for depth in range(self.length) if targets_by_depth[depth]
+            ], dim=0)
+            nll, hits = self._mtp_selected_token_loss(all_features, all_targets)
+            offset = 0
+            for depth in range(self.length):
+                count = depth_counts[depth]
+                if count:
+                    sums[depth] = sums[depth] + nll[offset:offset + count].sum()
+                    correct[depth] = (
+                        correct[depth]
+                        + hits[offset:offset + count].detach().sum()
+                    )
+                    offset += count
         losses = [value / count.clamp_min(1) for value, count in zip(sums, counts, strict=True)]
         return (losses, [value.detach() for value in losses],
                 [value / count.clamp_min(1) for value, count in zip(correct, counts, strict=True)],
@@ -154,7 +188,10 @@ class MTPModel(nn.Module):
             valid = (docs >= 0) & (rope < prefixes[docs.clamp_min(0)]) & (steps[docs.clamp_min(0)] > 0)
             docs.masked_fill_(~valid, -1)
         state = hidden_states.detach()
-        results = ([], [], [], [], [])
+        zeros = []
+        depth_counts = []
+        features_by_depth = [None] * self.length
+        targets_by_depth = [None] * self.length
         for depth in range(self.length):
             requested, same_doc = layout.shifted(depth + 1)
             ids = layout.lookup(layout.full_ids, requested).unsqueeze(0)
@@ -165,22 +202,49 @@ class MTPModel(nn.Module):
             keep = ((layout.docs >= 0) & (depth < steps[layout.docs.clamp_min(0)]) & same_doc
                     & layout.lookup(layout.full_loss, label_positions).bool())
             selected = keep.nonzero().flatten()
-            numerator = state.sum() * 0.0
+            zeros.append(state.sum() * 0.0)
+            count = selected.numel()
+            depth_counts.append(count)
+            if count:
+                targets_by_depth[depth] = labels.index_select(0, selected)
+                features_by_depth[depth] = state[0].index_select(0, selected)
+        feature_parts = [f for f in features_by_depth if f is not None]
+        if feature_parts:
+            nll, hits = self._mtp_selected_token_loss(
+                torch.cat(feature_parts, dim=0),
+                torch.cat([t for t in targets_by_depth if t is not None], dim=0),
+            )
+        numerators = []
+        corrects = []
+        offset = 0
+        for depth in range(self.length):
+            numerator = zeros[depth]
             correct = numerator.detach()
-            if selected.numel():
-                targets = labels.index_select(0, selected)
-                features = state[0].index_select(0, selected)
-                loss, hits = self._mtp_selected_loss(features, targets)
-                numerator = numerator + loss
-                correct = correct + hits.detach()
-            stats = torch.stack((numerator.detach().float(), correct.float(),
-                                 numerator.new_tensor(selected.numel()).float()))
-            if layout.cp_size > 1:
-                dist.all_reduce(stats, group=layout.group)
-            denominator = stats[2].clamp_min(1)
-            results[0].append(numerator / denominator * layout.cp_size)
-            results[1].append(stats[0] / denominator)
-            results[2].append(stats[1] / denominator)
-            results[3].append(stats[2])
-            results[4].append(torch.zeros_like(denominator))
+            count = depth_counts[depth]
+            if count:
+                numerator = numerator + nll[offset:offset + count].sum()
+                correct = correct + hits[offset:offset + count].detach().sum()
+                offset += count
+            numerators.append(numerator)
+            corrects.append(correct)
+        stats = torch.stack([
+            torch.stack((
+                numerators[depth].detach().float(),
+                corrects[depth].float(),
+                numerators[depth].new_tensor(depth_counts[depth]).float(),
+            ))
+            for depth in range(self.length)
+        ])
+        if layout.cp_size > 1:
+            dist.all_reduce(stats, group=layout.group)
+        denominator = stats[:, 2].clamp_min(1)
+        results = ([], [], [], [], [])
+        for depth in range(self.length):
+            results[0].append(
+                numerators[depth] / denominator[depth] * layout.cp_size
+            )
+            results[1].append(stats[depth, 0] / denominator[depth])
+            results[2].append(stats[depth, 1] / denominator[depth])
+            results[3].append(stats[depth, 2])
+            results[4].append(torch.zeros_like(denominator[depth]))
         return results

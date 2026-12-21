@@ -210,3 +210,65 @@ def test_mtp_integration_matches_reference_with_frozen_head(monkeypatch, thd):
     torch.testing.assert_close(fused[1], ref[1])
     assert fused[2] == ref[2]
     _assert_gradient_close(fused[3], ref[3], "integration scale")
+
+
+def _multi_depth_setup(seed=5, n=300, length=3):
+    torch.manual_seed(seed)
+    draft = _Draft()
+    draft.lm_head.weight.requires_grad_(False)
+    wrapper = MTPModel(draft, length=length).to(
+        device="cuda", dtype=torch.bfloat16)
+    ids = torch.randint(0, 32, (1, n), device="cuda")
+    hidden = torch.randn(1, n, 16, device="cuda", dtype=torch.bfloat16)
+    mask = torch.ones(1, n, device="cuda", dtype=torch.bool)
+    attn = torch.ones(1, n, device="cuda")
+    positions = torch.arange(n, device="cuda")
+    from aspec.models.ops.eagle_thd import EagleTHDLayout
+    layout = EagleTHDLayout([n], ids.flatten(), mask.flatten(), positions)
+    return wrapper, ids, hidden, mask, attn, layout
+
+
+@pytest.mark.parametrize("thd", [False, True])
+def test_mtp_multi_depth_fused_batches_all_depths_once(monkeypatch, thd):
+    _skip_below_fused_capability()
+    wrapper, ids, hidden, mask, attn, layout = _multi_depth_setup()
+    real_use = mtp_module.use_fused_medusa_ce
+    real_medusa = mtp_module.medusa_head_ce
+    calls = []
+
+    def counted_medusa(*args, **kwargs):
+        calls.append(args[0].shape[0])
+        return real_medusa(*args, **kwargs)
+
+    def run():
+        wrapper.zero_grad(set_to_none=True)
+        if thd:
+            out = wrapper(None, hidden, None, None, thd_layout=layout)
+        else:
+            out = wrapper(ids, hidden, mask, attn)
+        losses, _, accs, counts, _ = out
+        sum(losses).backward()
+        grad = wrapper.draft_model.scale.grad.detach().clone()
+        return (
+            [value.detach().clone() for value in losses],
+            [value.detach().clone() for value in accs],
+            [value.detach().clone() for value in counts],
+            grad,
+        )
+
+    monkeypatch.setattr(mtp_module, "use_fused_medusa_ce", lambda *a, **k: False)
+    reference = run()
+    assert not calls
+
+    monkeypatch.setattr(mtp_module, "use_fused_medusa_ce", real_use)
+    monkeypatch.setattr(mtp_module, "medusa_head_ce", counted_medusa)
+    fused = run()
+
+    assert calls == [888]
+    for actual, expected in zip(fused[0], reference[0], strict=True):
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-3)
+    for actual, expected in zip(fused[1], reference[1], strict=True):
+        torch.testing.assert_close(actual, expected)
+    for actual, expected in zip(fused[2], reference[2], strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    _assert_gradient_close(fused[3], reference[3], "multi-depth scale")
