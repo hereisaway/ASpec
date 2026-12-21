@@ -142,6 +142,29 @@ def test_forward_supervises_long_padded_selection_in_one_call(monkeypatch):
     assert torch.isfinite(wrapper.draft_model.scale.grad).all()
 
 
+def test_fused_selected_loss_does_not_wrap_outer_checkpoint(monkeypatch):
+    wrapper = _wrapper().train()
+    features = torch.randn(300, 16, requires_grad=True)
+    targets = torch.randint(0, 13, (300,))
+    calls = []
+
+    def fake_medusa(hidden, weight, target, **kwargs):
+        calls.append((hidden.shape[0], kwargs))
+        return hidden.float().sum(-1), torch.zeros(hidden.shape[0])
+
+    def reject_checkpoint(*args, **kwargs):
+        raise AssertionError("fused selected loss must not use outer checkpoint")
+
+    monkeypatch.setattr(mtp_module, "use_fused_medusa_ce", lambda *a, **k: True)
+    monkeypatch.setattr(mtp_module, "medusa_head_ce", fake_medusa)
+    monkeypatch.setattr(mtp_module, "checkpoint", reject_checkpoint)
+    loss, hits = wrapper._mtp_selected_loss(features, targets)
+    assert calls == [(300, {"save_logits": True})]
+    loss.backward()
+    assert torch.isfinite(features.grad).all()
+    assert torch.isfinite(hits)
+
+
 def test_forward_padded_metrics_stay_fp32_for_empty_and_nonempty_bf16_mask():
     wrapper = _wrapper().train().to(dtype=torch.bfloat16)
     ids = torch.randint(0, 13, (1, 8))

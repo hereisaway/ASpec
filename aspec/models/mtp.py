@@ -86,10 +86,6 @@ class MTPModel(nn.Module):
         if not getattr(draft, "is_lm_head_factorized", False):
             weight = draft.lm_head.weight
             if use_fused_medusa_ce(features, weight, num_rows=features.shape[0]):
-                if self.training and torch.is_grad_enabled():
-                    return checkpoint(
-                        self._fused_mtp_selected_loss, features, targets,
-                        use_reentrant=False)
                 return self._fused_mtp_selected_loss(features, targets)
         loss = features.new_zeros((), dtype=torch.float32)
         hits = features.new_zeros((), dtype=torch.float32)
