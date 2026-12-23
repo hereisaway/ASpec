@@ -130,9 +130,9 @@ def test_forward_supervises_long_padded_selection_in_one_call(monkeypatch):
     seen = []
     selected_loss = wrapper._mtp_selected_loss
 
-    def spy(features, targets):
+    def spy(features, targets, logits_budget=None):
         seen.append((features.shape[0], targets.shape[0]))
-        return selected_loss(features, targets)
+        return selected_loss(features, targets, logits_budget)
 
     monkeypatch.setattr(wrapper, "_mtp_selected_loss", spy)
     losses, *_ = wrapper(ids, hidden, mask, attention)
@@ -179,4 +179,41 @@ def test_forward_padded_metrics_stay_fp32_for_empty_and_nonempty_bf16_mask():
             assert tensor.dtype == torch.float32
         sum(losses).backward()
         assert wrapper.draft_model.scale.grad is not None
+        assert torch.isfinite(wrapper.draft_model.scale.grad).all()
+
+
+def test_save_fused_logits_shares_budget_across_calls(monkeypatch):
+    monkeypatch.setattr(mtp_module, "SAVE_LOGITS_BUDGET_BYTES", 500)
+    wrapper = _wrapper().train()
+    budget = wrapper._fused_logits_budget()
+    assert budget == [500]
+    assert wrapper._save_fused_logits(10, 13, budget) is True
+    assert budget == [240]
+    assert wrapper._save_fused_logits(10, 13, budget) is False
+    assert budget == [240]
+    assert wrapper._save_fused_logits(5, 13, budget) is True
+    assert budget == [110]
+
+
+def test_forward_shares_logits_budget_across_depths_and_samples(monkeypatch):
+    monkeypatch.setattr(mtp_module, "SAVE_LOGITS_BUDGET_BYTES", 200)
+    wrapper = MTPModel(_Draft(), length=3).train()
+    ids = torch.randint(0, 13, (2, 10))
+    hidden = torch.randn(2, 10, 16)
+    mask = torch.ones(2, 10)
+    attention = torch.ones(2, 10)
+    saved = []
+
+    def fake_medusa(features, weight, targets, **kwargs):
+        saved.append(kwargs["save_logits"])
+        return features.float().sum(-1), torch.zeros(features.shape[0])
+
+    monkeypatch.setattr(mtp_module, "use_fused_medusa_ce", lambda *a, **k: True)
+    monkeypatch.setattr(mtp_module, "medusa_head_ce", fake_medusa)
+    for _ in range(2):
+        saved.clear()
+        wrapper.zero_grad(set_to_none=True)
+        losses, *_ = wrapper(ids, hidden, mask, attention)
+        assert saved == [True, False, False, False, False, False]
+        sum(losses).backward()
         assert torch.isfinite(wrapper.draft_model.scale.grad).all()
