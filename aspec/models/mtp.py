@@ -22,7 +22,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from aspec.models.medusa import should_save_fused_logits
+from aspec.models.medusa import SAVE_LOGITS_BUDGET_BYTES, should_save_fused_logits
 from aspec.models.ops.medusa_ce import medusa_head_ce, use_fused_medusa_ce
 
 
@@ -48,10 +48,23 @@ class MTPModel(nn.Module):
                               depth=depth, use_reentrant=False)
         return self.draft_model.predict(state, ids, positions, layout, depth=depth)
 
-    def _save_fused_logits(self, tokens, vocab):
-        return should_save_fused_logits(
+    def _fused_logits_budget(self):
+        if self.training and torch.is_grad_enabled():
+            return [SAVE_LOGITS_BUDGET_BYTES]
+        return None
+
+    def _save_fused_logits(self, tokens, vocab, logits_budget=None):
+        if not should_save_fused_logits(
             tokens, vocab, 1, self.training and torch.is_grad_enabled()
-        )
+        ):
+            return False
+        if logits_budget is None:
+            return True
+        retained = tokens * vocab * 2
+        if retained > logits_budget[0]:
+            return False
+        logits_budget[0] -= retained
+        return True
 
     def _reference_mtp_loss_chunk(self, features, targets):
         logits = self.draft_model.lm_head(features)
@@ -68,25 +81,26 @@ class MTPModel(nn.Module):
                 return nll.sum(), hits.sum()
         return self._reference_mtp_loss_chunk(features, targets)
 
-    def _fused_mtp_selected_loss(self, features, targets):
+    def _fused_mtp_selected_loss(self, features, targets, logits_budget=None):
         weight = self.draft_model.lm_head.weight
         nll, hits = medusa_head_ce(
             features,
             weight,
             targets,
             save_logits=self._save_fused_logits(
-                features.shape[0], weight.shape[0]
+                features.shape[0], weight.shape[0], logits_budget
             ),
         )
         return nll.sum(), hits.sum()
 
-    def _mtp_selected_loss(self, features, targets):
+    def _mtp_selected_loss(self, features, targets, logits_budget=None):
         """Loss and hits for all selected rows of one depth in one call."""
         draft = self.draft_model
         if not getattr(draft, "is_lm_head_factorized", False):
             weight = draft.lm_head.weight
             if use_fused_medusa_ce(features, weight, num_rows=features.shape[0]):
-                return self._fused_mtp_selected_loss(features, targets)
+                return self._fused_mtp_selected_loss(
+                    features, targets, logits_budget)
         loss = features.new_zeros((), dtype=torch.float32)
         hits = features.new_zeros((), dtype=torch.float32)
         for start in range(0, features.shape[0], 128):
@@ -112,6 +126,7 @@ class MTPModel(nn.Module):
         sums = [zero for _ in range(self.length)]
         counts = [zero.detach() for _ in range(self.length)]
         correct = [zero.detach() for _ in range(self.length)]
+        logits_budget = self._fused_logits_budget()
         for row, length in enumerate(lengths):
             steps = min(self.length, max(0, length - 2))
             valid_length = length - steps - 1
@@ -130,7 +145,8 @@ class MTPModel(nn.Module):
                 if selected.numel():
                     targets = labels.index_select(0, selected)
                     features = state[0].index_select(0, selected)
-                    loss, hits = self._mtp_selected_loss(features, targets)
+                    loss, hits = self._mtp_selected_loss(
+                        features, targets, logits_budget)
                     sums[depth] = sums[depth] + loss
                     correct[depth] = correct[depth] + hits.detach()
                 counts[depth] = counts[depth] + selected.numel()
@@ -150,6 +166,7 @@ class MTPModel(nn.Module):
             valid = (docs >= 0) & (rope < prefixes[docs.clamp_min(0)]) & (steps[docs.clamp_min(0)] > 0)
             docs.masked_fill_(~valid, -1)
         state = hidden_states.detach()
+        logits_budget = self._fused_logits_budget()
         results = ([], [], [], [], [])
         for depth in range(self.length):
             requested, same_doc = layout.shifted(depth + 1)
@@ -166,7 +183,8 @@ class MTPModel(nn.Module):
             if selected.numel():
                 targets = labels.index_select(0, selected)
                 features = state[0].index_select(0, selected)
-                loss, hits = self._mtp_selected_loss(features, targets)
+                loss, hits = self._mtp_selected_loss(
+                    features, targets, logits_budget)
                 numerator = numerator + loss
                 correct = correct + hits.detach()
             stats = torch.stack((numerator.detach().float(), correct.float(),
